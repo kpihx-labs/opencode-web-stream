@@ -37,7 +37,7 @@ const MUTE_KEY = "opencodeWebStream.muted";
 const FALSE_BARGE_IN_MS = 2200;
 
 type Global = typeof globalThis & {
-  [STATE_KEY]?: { destroy: () => void; logs: () => unknown[]; version: string; directory: () => string; speak: (text: string) => void };
+  [STATE_KEY]?: { destroy: () => void; logs: () => unknown[]; version: string; directory: () => string };
 };
 
 class CockpitApp {
@@ -236,18 +236,6 @@ class CockpitApp {
       log.warn("composer injection failed", err);
       return false;
     }
-  }
-
-  /** Debug hook: drive the exact WS transcript path the recognizer uses. */
-  debugSpeak(text: string) {
-    this.link.send({
-      type: "transcript",
-      sessionID: this.sessionID,
-      text,
-      bargeIn: false,
-      directory: this.directory,
-      ...this.currentUiMeta(),
-    });
   }
 
   /** Show which session the cockpit is actually following, so a mismatch is visible. */
@@ -1204,6 +1192,5 @@ scope[STATE_KEY] = {
   // Live debug hook: read the workspace exactly as the plugin resolves it, so a
   // browser check can validate the new-session flow before the user speaks.
   directory: () => resolveWorkspaceDirectory(sessionIdFromLocation()),
-  speak: (text) => app.debugSpeak(text),
 };
 void app.start();

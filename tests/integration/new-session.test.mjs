@@ -11,11 +11,13 @@ import { Logger } from "../../dist/daemon/log.js";
 import { sessionUrl } from "../../dist/daemon/core/orchestrator.js";
 
 /**
- * New-session contract: the daemon NEVER creates a session from voice. It
- * triages the recognized words and asks the cockpit to type them into OpenCode
- * Web's composer and press Send. The web app then owns session creation, which
- * is what typing and pressing enter does. Daemon-created sessions used to leave
- * an orphan streamer binding behind (the "zombie" sessions).
+ * New-session contract: the voice stream is the only origin of the first
+ * message. A virgin turn goes through triage + the streamer like any other
+ * turn. A greeting is spoken and stops there. Only a decision that commits to
+ * a concrete action asks the browser to type the DECIDED words into OpenCode
+ * Web's composer and press Send; the web app then creates the session. The
+ * daemon never fabricates a main session, and the streamer binding is moved
+ * onto the real session instead of being left orphaned.
  */
 
 const DIRECTORY = "/home/user/project";
@@ -61,33 +63,96 @@ async function harness() {
   };
 }
 
+async function arm(h) {
+  h.send({ type: "live", sessionID: "", enabled: true, directory: DIRECTORY });
+  await until(() => h.of("state").length > 0, { label: "armed" });
+}
+
 test("live on the new-session page arms without touching the server", async (t) => {
   const h = await harness();
   t.after(() => h.cleanup());
 
-  h.send({ type: "live", sessionID: "", enabled: true, directory: DIRECTORY });
-  await until(() => h.of("state").length > 0, { label: "state" });
+  await arm(h);
 
   assert.equal(h.of("state")[0].state, "listening");
   assert.equal(h.of("error").length, 0, "an empty session is normal here, not an error");
   assert.equal(h.opencode.prompts.length, 0);
 });
 
-test("speaking on the new-session page asks the browser to inject the words into the composer", async (t) => {
+test("a greeting on a virgin session is spoken and reaches neither composer nor session", async (t) => {
   const h = await harness();
   t.after(() => h.cleanup());
-  h.send({ type: "live", sessionID: "", enabled: true, directory: DIRECTORY });
-  await until(() => h.of("state").length > 0, { label: "armed" });
+  await arm(h);
+  h.opencode.replyWith("<reply>Bonjour, je vous écoute.</reply>");
 
-  const text = "ajoute un test sur le découpage des phrases";
-  h.send({ type: "transcript", sessionID: "", text, bargeIn: false, directory: DIRECTORY });
+  h.send({ type: "transcript", sessionID: "", text: "bonjour", bargeIn: false, directory: DIRECTORY });
+
+  const spoken = await until(() => h.of("speak")[0], { label: "greeting spoken" });
+  assert.equal(spoken.utterance.sessionID, "");
+  assert.ok(spoken.utterance.text.includes("Bonjour"));
+  assert.equal(h.of("inject_composer").length, 0, "a greeting is never injected");
+  assert.equal(h.of("navigate").length, 0, "the daemon must not create the session");
+  assert.equal(h.opencode.prompts.some((p) => p.async), false, "no server injection");
+  assert.equal(h.opencode.sessions.size, 1, "only the streamer session exists");
+});
+
+test("a noise turn on a virgin session is dropped by triage without an injection", async (t) => {
+  const h = await harness();
+  t.after(() => h.cleanup());
+  await arm(h);
+  h.opencode.replyWith("<quiet/>");
+
+  h.send({ type: "transcript", sessionID: "", text: "euh", bargeIn: false, directory: DIRECTORY });
+  await until(() => h.of("heard").some((m) => m.decision === "quiet" || m.decision === "quiet(local)"), { label: "quiet heard" });
+
+  assert.equal(h.of("inject_composer").length, 0);
+  assert.equal(h.of("speak").length, 0);
+});
+
+test("a committed action on a virgin session injects the DECIDED text, not the raw transcript", async (t) => {
+  const h = await harness();
+  t.after(() => h.cleanup());
+  await arm(h);
+  const action = "Ajoute un test sur le découpage des phrases.";
+  h.opencode.replyWith(`<inject mode="queue">${action}</inject>`);
+
+  h.send({
+    type: "transcript",
+    sessionID: "",
+    text: "euh ajoute un test sur le découpage stp",
+    bargeIn: false,
+    directory: DIRECTORY,
+  });
 
   const injected = await until(() => h.of("inject_composer")[0], { label: "inject_composer" });
-  assert.equal(injected.text, text);
+  assert.equal(injected.text, action, "the decided action is injected, not the raw words");
   assert.equal(injected.sessionID, "");
   assert.equal(h.of("navigate").length, 0, "the daemon must not create the session");
-  assert.equal(h.opencode.prompts.length, 0, "no REST prompt on a session that does not exist");
-  assert.equal(h.daemon.registry.binding(""), undefined, "no orphan streamer binding");
+  assert.equal(h.opencode.prompts.some((p) => p.async), false, "no server route before a session exists");
+});
+
+test("when the web app creates the session the virtual streamer binding is transferred, not orphaned", async (t) => {
+  const h = await harness();
+  t.after(() => h.cleanup());
+  await arm(h);
+  h.opencode.replyWith('<inject mode="queue">Ajoute un test.</inject>');
+
+  h.send({ type: "transcript", sessionID: "", text: "ajoute un test", bargeIn: false, directory: DIRECTORY });
+  const injected = await until(() => h.of("inject_composer")[0], { label: "inject_composer" });
+  const virtual = h.daemon.registry.binding("");
+  assert.ok(virtual, "a streamer exists for the virgin turn");
+  const streamerCount = () => [...h.opencode.sessions.values()].filter((s) => /streamer/i.test(s.title)).length;
+  assert.equal(streamerCount(), 1);
+
+  const session = h.opencode.addSession({ id: "ses_web_created", directory: DIRECTORY });
+  h.opencode.emit(DIRECTORY, "session.created", { info: session });
+
+  await until(() => h.daemon.registry.binding(session.id)?.streamerID === virtual.streamerID, { label: "binding transferred" });
+  assert.equal(h.daemon.registry.binding(""), undefined, "no orphan binding on the empty id");
+  assert.equal(streamerCount(), 1, "no second streamer session was created");
+  await until(() => h.of("navigate")[0], { label: "navigate" });
+  assert.equal(h.of("navigate")[0].sessionID, session.id);
+  assert.ok(injected.text.includes("Ajoute un test"));
 });
 
 test("a transcript on a live-off session never creates a streamer", async (t) => {
@@ -112,10 +177,10 @@ test("a transcript on a live-off session never creates a streamer", async (t) =>
 test("turning live off on a new session stops composer injection", async (t) => {
   const h = await harness();
   t.after(() => h.cleanup());
-  h.send({ type: "live", sessionID: "", enabled: true, directory: DIRECTORY });
-  await until(() => h.of("state").length > 0, { label: "armed" });
+  await arm(h);
   h.send({ type: "live", sessionID: "", enabled: false });
   await new Promise((r) => setTimeout(r, 100));
+  h.opencode.replyWith('<inject mode="queue">Fais quelque chose.</inject>');
   h.send({ type: "transcript", sessionID: "", text: "tu es là ?", bargeIn: false, directory: DIRECTORY });
   await new Promise((r) => setTimeout(r, 150));
   assert.equal(h.of("inject_composer").length, 0, "no injection after live off");
@@ -128,18 +193,6 @@ test("the url the cockpit is sent to is the one opencode web uses", () => {
   assert.equal(id, "ses_abc");
 });
 
-test("no streamer is bound until the web app creates the session", async (t) => {
-  const h = await harness();
-  t.after(() => h.cleanup());
-  h.send({ type: "live", sessionID: "", enabled: true, directory: DIRECTORY });
-  await until(() => h.of("state").length > 0, { label: "armed" });
-  h.send({ type: "transcript", sessionID: "", text: "on commence", bargeIn: false, directory: DIRECTORY });
-  await until(() => h.of("inject_composer").length > 0, { label: "inject_composer" });
-  assert.equal(h.of("navigate").length, 0);
-  assert.equal(h.opencode.prompts.some((p) => p.body.noReply), false, "no streamer seeded by the daemon");
-  assert.equal(h.daemon.registry.binding(""), undefined);
-});
-
 test("without a directory the daemon says so instead of crashing", async (t) => {
   const h = await harness();
   t.after(() => h.cleanup());
@@ -148,13 +201,13 @@ test("without a directory the daemon says so instead of crashing", async (t) => 
   await until(() => h.of("error").length > 0, { label: "error" });
   assert.equal(h.of("error")[0].message, "no_directory");
 
+  h.opencode.replyWith('<inject mode="queue">Fais quelque chose.</inject>');
   h.send({ type: "transcript", sessionID: "", text: "fais quelque chose", bargeIn: false });
   await new Promise((r) => setTimeout(r, 150));
   assert.equal(h.of("inject_composer").length, 0, "nothing is injected without a workspace");
-  assert.equal(h.opencode.prompts.length, 0);
 });
 
-test("a refused live re-arms once the directory arrives, then the first word is injected", async (t) => {
+test("a refused live re-arms once the directory arrives, then the streamer decides", async (t) => {
   const h = await harness();
   t.after(() => h.cleanup());
 
@@ -163,23 +216,27 @@ test("a refused live re-arms once the directory arrives, then the first word is 
   assert.equal(h.of("error")[0].message, "no_directory");
   assert.equal(h.of("navigate").length, 0);
 
+  h.opencode.replyWith('<inject mode="queue">Lance la vérification.</inject>');
   h.send({ type: "live", sessionID: "", enabled: true, directory: DIRECTORY });
-  h.send({ type: "transcript", sessionID: "", text: "bonjour", bargeIn: false, directory: DIRECTORY });
+  h.send({ type: "transcript", sessionID: "", text: "lance la vérification", bargeIn: false, directory: DIRECTORY });
   const injected = await until(() => h.of("inject_composer")[0], { label: "inject_composer after re-arm" });
-  assert.equal(injected.text, "bonjour");
+  assert.ok(injected.text.includes("vérification"));
   assert.equal(h.of("navigate").length, 0);
 });
 
-test("once a real session exists, the ordinary path still narrates", async (t) => {
+test("once a real session exists, a committed action follows the server route only", async (t) => {
   const h = await harness();
   t.after(() => h.cleanup());
   const session = h.opencode.addSession({ id: "ses_live", directory: DIRECTORY });
   h.send({ type: "live", sessionID: session.id, enabled: true, directory: DIRECTORY });
   await until(() => h.daemon.orchestrator.sessions.get(session.id)?.live === true, { label: "live on" });
 
-  h.opencode.replyWith("<reply>On démarre.</reply>");
-  h.send({ type: "transcript", sessionID: session.id, text: "salut", bargeIn: false, directory: DIRECTORY });
-  await until(() => h.of("speak").length > 0, { label: "reply spoken" });
-  const spoken = h.of("speak").map((m) => m.utterance);
-  assert.ok(spoken.some((u) => u.sessionID === session.id));
+  h.opencode.replyWith('<inject mode="queue">Réponds à la question.</inject>');
+  h.send({ type: "transcript", sessionID: session.id, text: "fais le", bargeIn: false, directory: DIRECTORY });
+  await until(() => h.opencode.prompts.some((p) => p.async && p.sessionID === session.id), { label: "server injection" });
+
+  assert.equal(h.of("inject_composer").length, 0, "no DOM fallback once a session id exists");
+  const injections = h.opencode.prompts.filter((p) => p.async && p.sessionID === session.id);
+  assert.equal(injections.length, 1, "exactly one injection, no duplicate");
+  assert.ok(injections[0].body.parts.some((p) => p.text.includes("Réponds à la question")));
 });

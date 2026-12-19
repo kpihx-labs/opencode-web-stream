@@ -43,7 +43,7 @@ export class StreamerSession {
   private disposed = false;
 
   constructor(
-    readonly mainSessionID: string,
+    public mainSessionID: string,
     public directory: string,
     private mainTitle: string,
     private readonly client: OpencodeClient,

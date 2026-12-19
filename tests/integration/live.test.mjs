@@ -345,6 +345,38 @@ test("a pending permission is announced and can be answered by voice", async (t)
   assert.deepEqual(h.opencode.permissionReplies[0], { sessionID: session.id, permissionID: "per_1", response: "once" });
 });
 
+test("a spoken permission grant alone never stands in for the real action", async (t) => {
+  const h = await harness();
+  t.after(() => h.cleanup());
+  const session = h.opencode.addSession({ id: "ses_main", directory: DIRECTORY });
+  await goLive(h, session);
+  h.opencode.replyWith("<say>Je veux lancer la migration sur la base locale, tu me confirmes ?</say>");
+
+  h.opencode.emit(DIRECTORY, "permission.asked", {
+    id: "per_1",
+    sessionID: session.id,
+    permission: "bash",
+    patterns: ["npm run migrate"],
+    metadata: { command: "npm run migrate" },
+    always: [],
+  });
+  await until(() => h.cockpit.spoken.some((u) => u.kind === "blocked"), { label: "blocked narration" });
+
+  // The streamer only SPEAKS a grant — no <permission> tag is emitted. The voice
+  // channel addresses the human, it must not perform the authorization itself.
+  h.opencode.replyWith("<say>Je t'accorde les permissions.</say>");
+  h.cockpit.send({ type: "transcript", sessionID: session.id, text: "oui vas-y", bargeIn: false });
+  await until(() => h.cockpit.spoken.some((u) => /accorde les permissions/.test(u.text)), { label: "grant spoken" });
+  await new Promise((r) => setTimeout(r, 120));
+
+  assert.equal(h.opencode.permissionReplies.length, 0, "a spoken claim is not a permission reply");
+  // The permission is still pending: it can only be resolved by a real <permission> tag.
+  h.opencode.replyWith('<permission answer="reject"/><say>Je refuse.</say>');
+  h.cockpit.send({ type: "transcript", sessionID: session.id, text: "non", bargeIn: false });
+  await until(() => h.opencode.permissionReplies.length > 0, { label: "real permission reply" });
+  assert.deepEqual(h.opencode.permissionReplies[0], { sessionID: session.id, permissionID: "per_1", response: "reject" });
+});
+
 test("a pending question is answered with the option labels", async (t) => {
   const h = await harness();
   t.after(() => h.cleanup());

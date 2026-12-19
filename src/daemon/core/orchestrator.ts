@@ -261,7 +261,7 @@ export class Orchestrator {
 
   snapshots(): SessionSnapshot[] {
     return [...this.sessions.values()]
-      .filter((s) => s.live && !this.isStreamer(s.id))
+      .filter((s) => s.id && s.live && !this.isStreamer(s.id))
       .map((s) => this.snapshot(s.id)!)
       .filter(Boolean);
   }
@@ -426,6 +426,28 @@ export class Orchestrator {
     return undefined;
   }
 
+  /**
+   * A voice turn on a virgin session used an in-memory virtual session (id "")
+   * with a streamer bound to it. When the web app creates the real session,
+   * move that binding onto the real id rather than leaving an orphan and
+   * starting a second streamer. The server-side streamer session keeps its
+   * context, so it resumes narration instead of starting over.
+   */
+  private adoptVirtualStreamer(realID: string): boolean {
+    const virtual = this.sessions.get("");
+    if (!virtual) return false;
+    const binding = this.registry.binding("");
+    if (binding) {
+      this.registry.unbind("");
+      this.registry.bind(realID, binding);
+      if (this.streamerIDs.get(binding.streamerID) === "") this.streamerIDs.set(binding.streamerID, realID);
+    }
+    virtual.streamer?.dispose();
+    this.sessions.delete("");
+    this.log.info("virtual streamer adopted by web session", { sessionID: realID, streamer: binding?.streamerID });
+    return Boolean(binding);
+  }
+
   private async startStreamer(s: Session) {
     if (!s.streamer) {
       s.streamer = new StreamerSession(
@@ -570,6 +592,7 @@ export class Orchestrator {
           // by a voice turn, and live was explicitly armed for this directory.
           if (type === "session.created" && !info.parentID && !s.liveRequested && s.directory && this.pendingLive.has(s.directory)) {
             this.pendingLive.delete(s.directory);
+            this.adoptVirtualStreamer(info.id);
             s.live = true;
             s.liveRequested = true;
             this.out.rebind(
@@ -1276,7 +1299,7 @@ export class Orchestrator {
     }
   }
 
-  private applyDecisions(s: Session, decisions: Decision[], ctx: { spoke: boolean; source: "beat" | "voice" | "blocked" | "digest"; expiresAt?: number; transcript?: string; bargeIn?: boolean }) {
+  private applyDecisions(s: Session, decisions: Decision[], ctx: { spoke: boolean; source: "beat" | "voice" | "blocked" | "digest"; expiresAt?: number; transcript?: string; bargeIn?: boolean; virgin?: boolean }) {
     // The label shown to the user names the action taken, so an acknowledgement
     // spoken alongside an injection never hides the injection itself.
     let decisionLabel = "quiet";
@@ -1326,8 +1349,17 @@ export class Orchestrator {
             this.log.warn("ignoring inject from non-voice source", { source: ctx.source, sessionID: s.id });
             break;
           }
-          label(`inject:${d.mode}`, 3);
-          this.scheduleInject(s, d.text, d.mode);
+          if (ctx.virgin) {
+            // The decision layer committed to an action and there is no session
+            // id yet: hand the DECIDED text to the browser, which types it into
+            // OpenCode Web's composer and submits it. The web app owns creation.
+            label("inject:composer", 3);
+            this.log.info("new-session action committed by streamer", { text: d.text.slice(0, 120) });
+            this.out.toSession("", { type: "inject_composer", sessionID: "", text: d.text });
+          } else {
+            label(`inject:${d.mode}`, 3);
+            this.scheduleInject(s, d.text, d.mode);
+          }
           break;
         case "permission":
           label(`permission:${d.answer}`, 3);
@@ -1471,13 +1503,41 @@ export class Orchestrator {
           return "control:stop";
         }
       }
-      this.log.info("inject composer for a new session", { text: raw.slice(0, 120) });
-      this.out.toSession("", { type: "inject_composer", sessionID: "", text: raw });
-      this.out.toSession("", { type: "heard", sessionID: "", raw, corrected: raw, decision: "inject:composer" });
-      return "inject:composer";
+      // A virgin turn still goes through the decision layer. The virtual
+      // session is in-memory only: no main session is fabricated on the server.
+      const s = this.ensureSession("", dir);
+      s.live = true;
+      s.liveRequested = true;
+      this.setLanguage(s, opts.lang);
+      if (!s.streamer) {
+        await this.startStreamer(s);
+        if (!s.streamer) return "no-streamer";
+      }
+      this.out.toSession("", { type: "heard", sessionID: "", raw, corrected: raw, decision: "…" });
+      const lexicon = await this.lexiconFor(dir);
+      const candidates = candidatesFor(raw, lexicon, this.registry.aliases(), { limit: this.cfg.lexicon.candidateTerms });
+      const lines = ["[VOICE]", `transcript: ${raw}`, `directory: ${dir}`, `language: ${s.lang}`, "session: new (not created yet)"];
+      if (opts.bargeIn) lines.push(`spoken_over: ${excerpt(opts.spokenOver ?? "", 300)}`);
+      if (candidates.length) {
+        lines.push("candidates:");
+        for (const c of candidates) lines.push(`- "${c.heard}" -> ${c.term}`);
+      }
+      const res = await this.askStreamer(s, "voice", lines.join("\n"), this.cfg.streamer.voiceTimeoutMs, "reply");
+      if (!res) {
+        this.log.warn("new-session voice: streamer unavailable", { text: raw.slice(0, 120) });
+        this.out.toSession("", { type: "heard", sessionID: "", raw, corrected: raw, decision: "silent" });
+        return "no-streamer";
+      }
+      if (res.superseded) return "superseded";
+      this.applyDecisions(s, res.decisions, { spoke: res.spoke, source: "voice", transcript: raw, bargeIn: opts.bargeIn, virgin: true });
+      return res.decisions.map((d) => d.kind).join(",");
     }
     const s = this.sessions.get(sessionID);
     if (!s || !s.liveRequested || !s.live) return "live_off";
+    // The web app may have created this session without the SSE event reaching
+    // us first: fold any virgin-session streamer binding into it now so no
+    // orphan is left behind.
+    this.adoptVirtualStreamer(sessionID);
     if (opts.agent || opts.model || opts.modelLabel) {
       await this.syncClientMeta(s, { agent: opts.agent, model: opts.model, modelLabel: opts.modelLabel }, { pushToServer: true });
     }
