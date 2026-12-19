@@ -11,13 +11,11 @@ import { Logger } from "../../dist/daemon/log.js";
 import { sessionUrl } from "../../dist/daemon/core/orchestrator.js";
 
 /**
- * Speaking on the new-session page has to work, and has to be visible.
- *
- * The first build assumed a session already existed and called the REST API
- * with an empty id, which returned the app's HTML and crashed the injection.
- * The user was left on a blank page while the agent worked out of sight. The
- * session is now created on the first spoken word and the cockpit is moved
- * onto it, which is what typing and pressing enter does.
+ * New-session contract: the daemon NEVER creates a session from voice. It
+ * triages the recognized words and asks the cockpit to type them into OpenCode
+ * Web's composer and press Send. The web app then owns session creation, which
+ * is what typing and pressing enter does. Daemon-created sessions used to leave
+ * an orphan streamer binding behind (the "zombie" sessions).
  */
 
 const DIRECTORY = "/home/user/project";
@@ -72,32 +70,55 @@ test("live on the new-session page arms without touching the server", async (t) 
 
   assert.equal(h.of("state")[0].state, "listening");
   assert.equal(h.of("error").length, 0, "an empty session is normal here, not an error");
-  // No session lookup with an empty id: that is what returned HTML and crashed.
   assert.equal(h.opencode.prompts.length, 0);
 });
 
-test("speaking on the new-session page creates the session and moves the cockpit onto it", async (t) => {
+test("speaking on the new-session page asks the browser to inject the words into the composer", async (t) => {
   const h = await harness();
   t.after(() => h.cleanup());
   h.send({ type: "live", sessionID: "", enabled: true, directory: DIRECTORY });
   await until(() => h.of("state").length > 0, { label: "armed" });
-  h.opencode.replyWith('<inject mode="queue">ajoute un test sur le découpage des phrases</inject><say>Je note ça.</say>');
 
-  h.send({ type: "transcript", sessionID: "", text: "ajoute un test sur le découpage des phrases", bargeIn: false, directory: DIRECTORY });
+  const text = "ajoute un test sur le découpage des phrases";
+  h.send({ type: "transcript", sessionID: "", text, bargeIn: false, directory: DIRECTORY });
 
-  const navigate = await until(() => h.of("navigate")[0], { label: "navigate" });
-  assert.ok(navigate.sessionID.startsWith("ses_"));
-  assert.equal(navigate.directory, DIRECTORY);
-  assert.equal(navigate.url, sessionUrl(DIRECTORY, navigate.sessionID));
+  const injected = await until(() => h.of("inject_composer")[0], { label: "inject_composer" });
+  assert.equal(injected.text, text);
+  assert.equal(injected.sessionID, "");
+  assert.equal(h.of("navigate").length, 0, "the daemon must not create the session");
+  assert.equal(h.opencode.prompts.length, 0, "no REST prompt on a session that does not exist");
+  assert.equal(h.daemon.registry.binding(""), undefined, "no orphan streamer binding");
+});
 
-  // The instruction lands in that session, as a real user message. The receipt
-  // comes back a round trip later, so wait for it rather than for the prompt.
-  const done = await until(() => h.of("inject_done").at(-1), { label: "injection receipt" });
-  assert.equal(done.ok, true);
-  assert.equal(done.sessionID, navigate.sessionID);
-  const injected = h.opencode.prompts.find((p) => p.sessionID === navigate.sessionID && p.async);
-  assert.ok(injected, "the instruction must reach the session that was just created");
-  assert.equal(injected.body.parts[0].text, "ajoute un test sur le découpage des phrases");
+test("a transcript on a live-off session never creates a streamer", async (t) => {
+  const h = await harness();
+  t.after(() => h.cleanup());
+  h.opencode.replyWith("<reply>On démarre.</reply>");
+  h.send({
+    type: "transcript",
+    sessionID: "ses_never_armed",
+    text: "réveille-toi",
+    bargeIn: false,
+    directory: DIRECTORY,
+  });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(h.of("inject_composer").length, 0);
+  assert.equal(h.of("navigate").length, 0);
+  assert.equal(h.of("speak").length, 0);
+  assert.equal(h.opencode.prompts.length, 0);
+  assert.equal(h.daemon.registry.binding("ses_never_armed"), undefined);
+});
+
+test("turning live off on a new session stops composer injection", async (t) => {
+  const h = await harness();
+  t.after(() => h.cleanup());
+  h.send({ type: "live", sessionID: "", enabled: true, directory: DIRECTORY });
+  await until(() => h.of("state").length > 0, { label: "armed" });
+  h.send({ type: "live", sessionID: "", enabled: false });
+  await new Promise((r) => setTimeout(r, 100));
+  h.send({ type: "transcript", sessionID: "", text: "tu es là ?", bargeIn: false, directory: DIRECTORY });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(h.of("inject_composer").length, 0, "no injection after live off");
 });
 
 test("the url the cockpit is sent to is the one opencode web uses", () => {
@@ -107,20 +128,16 @@ test("the url the cockpit is sent to is the one opencode web uses", () => {
   assert.equal(id, "ses_abc");
 });
 
-test("a streamer is bound to the new session, so narration starts immediately", async (t) => {
+test("no streamer is bound until the web app creates the session", async (t) => {
   const h = await harness();
   t.after(() => h.cleanup());
   h.send({ type: "live", sessionID: "", enabled: true, directory: DIRECTORY });
   await until(() => h.of("state").length > 0, { label: "armed" });
-  h.opencode.replyWith("<reply>C'est parti.</reply>");
-
   h.send({ type: "transcript", sessionID: "", text: "on commence", bargeIn: false, directory: DIRECTORY });
-  const navigate = await until(() => h.of("navigate")[0], { label: "navigate" });
-  await until(() => h.opencode.prompts.some((p) => p.body.noReply), { label: "streamer seeded" });
-
-  const binding = h.daemon.registry.binding(navigate.sessionID);
-  assert.ok(binding, "the new session must have a streamer bound to it");
-  assert.equal(binding.directory, DIRECTORY);
+  await until(() => h.of("inject_composer").length > 0, { label: "inject_composer" });
+  assert.equal(h.of("navigate").length, 0);
+  assert.equal(h.opencode.prompts.some((p) => p.body.noReply), false, "no streamer seeded by the daemon");
+  assert.equal(h.daemon.registry.binding(""), undefined);
 });
 
 test("without a directory the daemon says so instead of crashing", async (t) => {
@@ -133,33 +150,36 @@ test("without a directory the daemon says so instead of crashing", async (t) => 
 
   h.send({ type: "transcript", sessionID: "", text: "fais quelque chose", bargeIn: false });
   await new Promise((r) => setTimeout(r, 150));
-  assert.equal(h.opencode.prompts.length, 0, "nothing is sent to a session that cannot exist");
+  assert.equal(h.of("inject_composer").length, 0, "nothing is injected without a workspace");
+  assert.equal(h.opencode.prompts.length, 0);
 });
 
-test("once the session exists, everything follows the ordinary path", async (t) => {
+test("a refused live re-arms once the directory arrives, then the first word is injected", async (t) => {
   const h = await harness();
   t.after(() => h.cleanup());
+
+  h.send({ type: "live", sessionID: "", enabled: true });
+  await until(() => h.of("error").length > 0, { label: "no_directory" });
+  assert.equal(h.of("error")[0].message, "no_directory");
+  assert.equal(h.of("navigate").length, 0);
+
   h.send({ type: "live", sessionID: "", enabled: true, directory: DIRECTORY });
-  await until(() => h.of("state").length > 0, { label: "armed" });
+  h.send({ type: "transcript", sessionID: "", text: "bonjour", bargeIn: false, directory: DIRECTORY });
+  const injected = await until(() => h.of("inject_composer")[0], { label: "inject_composer after re-arm" });
+  assert.equal(injected.text, "bonjour");
+  assert.equal(h.of("navigate").length, 0);
+});
+
+test("once a real session exists, the ordinary path still narrates", async (t) => {
+  const h = await harness();
+  t.after(() => h.cleanup());
+  const session = h.opencode.addSession({ id: "ses_live", directory: DIRECTORY });
+  h.send({ type: "live", sessionID: session.id, enabled: true, directory: DIRECTORY });
+  await until(() => h.daemon.orchestrator.sessions.get(session.id)?.live === true, { label: "live on" });
+
   h.opencode.replyWith("<reply>On démarre.</reply>");
-  h.send({ type: "transcript", sessionID: "", text: "salut", bargeIn: false, directory: DIRECTORY });
-  const navigate = await until(() => h.of("navigate")[0], { label: "navigate" });
-
-  // A tool call on the new session narrates normally.
-  h.opencode.replyWith("<say>Je regarde le proxy.</say>");
-  h.opencode.emit(DIRECTORY, "message.part.updated", {
-    part: {
-      id: "p1",
-      sessionID: navigate.sessionID,
-      messageID: "m1",
-      type: "tool",
-      tool: "read",
-      callID: "c1",
-      state: { status: "completed", input: { filePath: "/a.ts" }, output: "ok", title: "a.ts", metadata: {} },
-    },
-  });
-  await until(() => h.messages.some((m) => m.type === "speak" && m.utterance.kind === "beat"), { label: "narration" });
-
-  const spoken = h.messages.filter((m) => m.type === "speak").map((m) => m.utterance);
-  assert.equal(spoken.at(-1).sessionID, navigate.sessionID);
+  h.send({ type: "transcript", sessionID: session.id, text: "salut", bargeIn: false, directory: DIRECTORY });
+  await until(() => h.of("speak").length > 0, { label: "reply spoken" });
+  const spoken = h.of("speak").map((m) => m.utterance);
+  assert.ok(spoken.some((u) => u.sessionID === session.id));
 });

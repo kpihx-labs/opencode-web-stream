@@ -37,7 +37,7 @@ const MUTE_KEY = "opencodeWebStream.muted";
 const FALSE_BARGE_IN_MS = 2200;
 
 type Global = typeof globalThis & {
-  [STATE_KEY]?: { destroy: () => void; logs: () => unknown[]; version: string };
+  [STATE_KEY]?: { destroy: () => void; logs: () => unknown[]; version: string; directory: () => string; speak: (text: string) => void };
 };
 
 class CockpitApp {
@@ -70,6 +70,11 @@ class CockpitApp {
   private voicePluginSelect?: HTMLSelectElement;
   private lastMetaKey = "";
   private metaSyncTimer?: number;
+  private sessionCandidate = "";
+  private sessionSwitchTimer?: number;
+  private listenEpoch = 0;
+  /** Timestamp of the last composer submission driven by voice on a new session. */
+  private newSessionInjectedAt = 0;
   private destroyed = false;
 
   constructor() {
@@ -139,7 +144,9 @@ class CockpitApp {
     primeVoices();
     this.sessionID = sessionIdFromLocation();
     this.directory = resolveWorkspaceDirectory(this.sessionID);
+    this.sessionCandidate = this.sessionID;
     this.ui.mount();
+    this.updateSessionBadge();
     this.ui.update({ muted: this.muted, digest: this.digest, state: "idle", lang: this.lang });
     this.refreshDirState();
     this.link.open();
@@ -185,6 +192,69 @@ class CockpitApp {
 
   private currentUiMeta(): { agent?: string; model?: { providerID: string; modelID: string }; modelLabel?: string } {
     return resolveUiMeta(this.sessionID, this.directory);
+  }
+
+  /**
+   * On the new-session page there is no session id yet. Inject the recognized
+   * words straight into OpenCode Web's composer and submit, so the web app
+   * creates the single real session. The daemon never creates one from voice,
+   * which is what used to leave orphan streamer sessions behind.
+   */
+  /**
+   * Type a daemon-approved voice turn into Rune Web's real composer and press
+   * Send. OpenCode Web then creates the session itself; the daemon never does.
+   * The timestamp guard stops a second STT utterance from re-submitting before
+   * the new session id has arrived from the URL.
+   */
+  private injectIntoComposer(text: string): boolean {
+    if (Date.now() - this.newSessionInjectedAt < 3000) return false;
+    try {
+      const field = document.querySelector<HTMLTextAreaElement | HTMLInputElement>(
+        'textarea[aria-label="Text input"], input[aria-label="Text input"]',
+      );
+      if (!field) {
+        log.warn("composer injection: no input found");
+        return false;
+      }
+      field.removeAttribute("inert");
+      field.style.pointerEvents = "auto";
+      field.focus();
+      if (!document.execCommand("insertText", false, text)) {
+        log.warn("composer injection: insertText refused");
+        return false;
+      }
+      // Rune Web's "Send" DOM button is an aria-only, pointer-events:none
+      // accessibility stub. The real submit is Enter on the hidden textarea
+      // that feeds the WASM composer (proven on the live page).
+      field.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }),
+      );
+      this.newSessionInjectedAt = Date.now();
+      log.info("new-session voice turn typed into composer and submitted", { chars: text.length });
+      return true;
+    } catch (err) {
+      log.warn("composer injection failed", err);
+      return false;
+    }
+  }
+
+  /** Debug hook: drive the exact WS transcript path the recognizer uses. */
+  debugSpeak(text: string) {
+    this.link.send({
+      type: "transcript",
+      sessionID: this.sessionID,
+      text,
+      bargeIn: false,
+      directory: this.directory,
+      ...this.currentUiMeta(),
+    });
+  }
+
+  /** Show which session the cockpit is actually following, so a mismatch is visible. */
+  private updateSessionBadge() {
+    // Live armed on the new-session page: the daemon is waiting for a session.
+    const label = this.sessionID ? this.sessionID.replace(/^ses_/, "").slice(0, 8) : this.live ? "armé…" : "";
+    this.ui.update({ sessionLabel: label });
   }
 
   private scheduleMetaSync(delayMs = 75) {
@@ -234,7 +304,10 @@ class CockpitApp {
       const meta = this.currentUiMeta();
       this.link.attach(this.sessionID, this.directory, !document.hidden, meta);
       this.refreshDirState();
+      // The draft panel is rendered AFTER the plugin starts. Live may have been
+      // refused for lack of a directory; re-arm it now that we can read it.
       if (this.live) {
+        log.info("re-arming live now that the workspace is known", { directory: this.directory });
         this.link.send({ type: "live", sessionID: this.sessionID, enabled: true, directory: this.directory, lang: this.transcriptLang(), ...meta });
       }
     }
@@ -242,27 +315,53 @@ class CockpitApp {
       this.syncMeta();
       return;
     }
+    // Debounce two identical reads. Rune Web rewrites the URL on navigation;
+    // switching the cockpit on a transient read is how ghost sessions appeared.
+    if (next !== this.sessionCandidate) {
+      this.sessionCandidate = next;
+      if (this.sessionSwitchTimer) window.clearTimeout(this.sessionSwitchTimer);
+      this.sessionSwitchTimer = window.setTimeout(() => {
+        this.sessionSwitchTimer = undefined;
+        const stable = sessionIdFromLocation();
+        if (stable === this.sessionCandidate && stable !== this.sessionID) this.applySessionSwitch(stable);
+      }, 500);
+      return;
+    }
+    // The candidate was seen twice: commit immediately.
+    if (this.sessionSwitchTimer) window.clearTimeout(this.sessionSwitchTimer);
+    this.sessionSwitchTimer = undefined;
+    this.applySessionSwitch(next);
+  }
+
+  private applySessionSwitch(next: string) {
+    const nextDirectory = resolveWorkspaceDirectory(next);
     // Arriving on a session we just created: keep listening, do not tear down.
     if (next && this.sessionID === "") {
       log.info("new session materialised", { sessionID: next, directory: this.directory });
       this.sessionID = next;
       this.link.attach(next, this.directory, !document.hidden, this.currentUiMeta());
+      this.updateSessionBadge();
       return;
     }
     log.info("session changed", { from: this.sessionID || "(new)", to: next || "(new-session)", directory: nextDirectory });
-    const wasLive = this.live;
-    if (wasLive) {
+    // A session change is a navigation, not a live command. Never re-arm live
+    // automatically: the user alone decides where the speaker is listening.
+    if (this.live) {
       this.live = false;
+      writeFlag(LIVE_KEY, false);
+      this.listenEpoch++;
       void this.stopListening();
+      this.player.cancel();
+      this.ui.update({ live: false, state: "idle" });
+      this.link.send({ type: "live", sessionID: this.sessionID, enabled: false, directory: this.directory });
     }
     if (this.sessionID) this.link.send({ type: "detach", sessionID: this.sessionID });
-    this.player.cancel();
     this.sessionID = next;
     if (nextDirectory) this.directory = nextDirectory;
     this.lastMetaKey = "";
     this.refreshDirState();
     this.link.attach(next, this.directory, !document.hidden, this.currentUiMeta());
-    if (wasLive) void this.toggleLive(true);
+    this.updateSessionBadge();
   }
 
   /** Grey the live button while no working directory is known. */
@@ -382,16 +481,22 @@ class CockpitApp {
     const next = force ?? !this.live;
     if (next === this.live) return;
     this.live = next;
+    // Invalidate every callback issued by the previous listening session. A
+    // transcript still in flight must never re-arm the daemon after live off.
+    const epoch = ++this.listenEpoch;
     writeFlag(LIVE_KEY, next);
     this.ui.update({ live: next, state: next ? "listening" : "idle" });
-    const meta = this.currentUiMeta();
-    this.link.send({ type: "live", sessionID: this.sessionID, enabled: next, directory: this.directory, lang: this.transcriptLang(), ...meta });
+    this.updateSessionBadge();
     if (next) {
+      this.link.send({ type: "live", sessionID: this.sessionID, enabled: true, directory: this.directory, lang: this.transcriptLang(), ...this.currentUiMeta() });
       await this.unlockAudio();
-      await this.startListening();
+      await this.startListening(epoch);
     } else {
+      // Stop the local loop FIRST, then tell the daemon. Any STT result that was
+      // already travelling is discarded by the epoch guard in onUtterance.
       await this.stopListening();
       this.player.cancel();
+      this.link.send({ type: "live", sessionID: this.sessionID, enabled: false, directory: this.directory, lang: this.transcriptLang() });
     }
   }
 
@@ -403,7 +508,7 @@ class CockpitApp {
     this.ui.update({ muted: this.muted });
   }
 
-  private async startListening() {
+  private async startListening(epoch = this.listenEpoch) {
     const statusPromise = this.refreshStatus();
     const reference = await this.player.unlock();
     this.mic = new Microphone(
@@ -506,10 +611,11 @@ class CockpitApp {
     return { bargeIn: true, spokenOver };
   }
 
-  private async onUtterance(blob: Blob, meta: { durationMs: number; startedDuringPlayback: boolean }) {
+  private async onUtterance(blob: Blob, meta: { durationMs: number; startedDuringPlayback: boolean }, epoch = this.listenEpoch) {
     // With the browser recognizer running, audio segmentation is only used for
     // barge-in timing; the transcript comes from the recognizer itself.
-    if (!this.serverEars) return;
+    // An epoch mismatch means live was toggled while STT was in flight: drop it.
+    if (epoch !== this.listenEpoch || !this.live || !this.serverEars) return;
     const context = this.consumeBargeIn();
     const bargeIn = context.bargeIn || meta.startedDuringPlayback || this.player.isPaused;
     const controller = new AbortController();
@@ -523,6 +629,9 @@ class CockpitApp {
         { sessionID: this.sessionID, directory: this.directory, lang: this.transcriptLang(), bargeIn, spokenOver: context.spokenOver, apply: true, ...uiMeta },
         controller.signal,
       );
+      // Live may have been switched off while the daemon was transcribing.
+      // Never let such a late result revive audio or the session.
+      if (epoch !== this.listenEpoch || !this.live) return;
       if (!result.text || result.decision === "echo" || result.decision === "quiet") {
         log.debug("stt utterance did not interrupt", { text: result.text?.slice(0, 60), decision: result.decision });
         if (!result.text) this.ui.showInterim("");
@@ -599,7 +708,22 @@ class CockpitApp {
 
   // ---- daemon messages ----------------------------------------------------
 
+  /** Session carried by a daemon message, if any. */
+  private messageSessionID(msg: ServerMessage): string | undefined {
+    if ("sessionID" in msg) return msg.sessionID;
+    if (msg.type === "speak") return msg.utterance.sessionID;
+    return undefined;
+  }
+
   private onServerMessage(msg: ServerMessage) {
+    // A ghost streamer speaking for a session we are not following must never
+    // reach the player. `navigate` is the one legitimate cross-session message:
+    // it moves the cockpit onto the session the daemon just created for us.
+    const sid = this.messageSessionID(msg);
+    if (sid && sid !== this.sessionID && msg.type !== "navigate") {
+      log.debug("dropped daemon message for another session", { type: msg.type, sessionID: sid, following: this.sessionID });
+      return;
+    }
     switch (msg.type) {
       case "hello":
       case "status": {
@@ -639,6 +763,12 @@ class CockpitApp {
         this.ui.hideInject(msg.ok ? undefined : msg.error === "cancelled" ? "annulé" : `échec: ${msg.error ?? ""}`);
         return;
       }
+      case "inject_composer": {
+        // New session: the daemon triaged the turn but must not create a
+        // session. Type the approved words into OpenCode Web and press Send.
+        this.injectIntoComposer(msg.text);
+        return;
+      }
       case "lexicon": {
         this.recognizer?.setPhrases(msg.phrases);
         log.debug("lexicon received", { terms: msg.phrases.length });
@@ -653,6 +783,18 @@ class CockpitApp {
         return;
       }
       case "error": {
+        // `no_directory` is the daemon refusing live on the new-session page.
+        // Release the local latch so the button and state stop lying.
+        if (msg.message === "no_directory") {
+          // The draft workspace is not rendered yet. Keep the user's live
+          // request armed: syncSession() will re-send `live` with the directory
+          // as soon as it can read it from the draft panel. Turning live off
+          // here was what left the cockpit stuck in "à l'écoute" forever.
+          log.warn("live armed, waiting for the workspace directory");
+          this.ui.update({ noDir: true, state: "listening" });
+          this.updateSessionBadge();
+          return;
+        }
         log.warn("daemon error", msg.message);
         return;
       }
@@ -741,9 +883,17 @@ class CockpitApp {
 }
 
 /** OpenCode Web routes are `/:dir/session/:id` and `/session/:id`. */
-export function sessionIdFromLocation(pathname = location.pathname): string {
-  const match = pathname.match(/\/session\/([^/?#]+)/);
-  return match ? decodeURIComponent(match[1]) : "";
+export function sessionIdFromLocation(
+  pathname = typeof location !== "undefined" ? location.pathname : "",
+  search = typeof location !== "undefined" ? location.search : "",
+  hash = typeof location !== "undefined" ? location.hash : "",
+): string {
+  // The visible conversation is the path. A stale `?session=` query must never
+  // override it — that was how voice ended up in a different session.
+  const match = `${pathname}${hash}`.match(/\/session\/([^/?#]+)/);
+  if (match) return decodeURIComponent(match[1]);
+  const query = new URLSearchParams(search).get("session");
+  return query || "";
 }
 
 /**
@@ -762,8 +912,26 @@ const TABS_KEY = "opencode.window.browser.dat:tabs";
 const TABS_INFO_KEY = "opencode.window.browser.dat:tabs.info";
 const TABS_RECENT_KEY = "opencode.window.browser.dat:tabs.recent";
 
+/**
+ * On the new-session page OpenCode Web V2 renders the workspace path as a leaf
+ * `<p>` in the draft panel. The URL carries neither `/session/` nor `?draftId=`,
+ * and the `tabs` store holds no `directory` for a draft — the rendered label is
+ * the only reliable source, exactly as the composer labels are for agent/model.
+ */
+export function directoryFromDom(): string {
+  if (typeof document === "undefined") return "";
+  const panel = document.getElementById("panel-body") ?? document;
+  for (const el of panel.querySelectorAll("p")) {
+    if (el.children.length) continue;
+    const text = (el.textContent ?? "").trim();
+    // An absolute filesystem path, never one of our own injected nodes.
+    if (/^\/[^\s]+$/.test(text) && !el.closest("[data-opencode-stream]")) return text;
+  }
+  return "";
+}
+
 function resolveWorkspaceDirectory(sessionID: string): string {
-  return directoryFromLocation() || directoryFromDraft() || directoryFromV2Tabs(sessionID);
+  return directoryFromLocation() || directoryFromDraft() || directoryFromV2Tabs(sessionID) || directoryFromDom();
 }
 
 /**
@@ -777,35 +945,29 @@ export function directoryFromV2Tabs(
 ): string {
   try {
     const rawInfo = localStorage.getItem(TABS_INFO_KEY);
-    if (rawInfo) {
-      const info = JSON.parse(rawInfo) as Record<string, { directory?: unknown }>;
-      const exact = info?.[`${origin}\n${pathname}`];
-      if (typeof exact?.directory === "string" && exact.directory.startsWith("/")) return exact.directory;
-      if (sessionID) {
-        const suffix = `/session/${encodeURIComponent(sessionID)}`;
-        for (const [key, entry] of Object.entries(info ?? {})) {
-          if (key.endsWith(suffix) && typeof entry?.directory === "string" && entry.directory.startsWith("/")) {
-            return entry.directory;
-          }
-        }
-      }
-      const rawRecent = localStorage.getItem(TABS_RECENT_KEY);
-      if (rawRecent) {
-        const recent = JSON.parse(rawRecent) as { key?: unknown };
-        if (typeof recent?.key === "string") {
-          const entry = info?.[recent.key];
-          if (typeof entry?.directory === "string" && entry.directory.startsWith("/")) return entry.directory;
+    const info: Record<string, { directory?: unknown }> = rawInfo
+      ? (JSON.parse(rawInfo) as Record<string, { directory?: unknown }>)
+      : {};
+    const exact = info[`${origin}\n${pathname}`];
+    if (typeof exact?.directory === "string" && exact.directory.startsWith("/")) return exact.directory;
+    if (sessionID) {
+      const suffix = `/session/${encodeURIComponent(sessionID)}`;
+      for (const [key, entry] of Object.entries(info)) {
+        if (key.endsWith(suffix) && typeof entry?.directory === "string" && entry.directory.startsWith("/")) {
+          return entry.directory;
         }
       }
     }
-    const rawTabs = localStorage.getItem(TABS_KEY);
-    if (rawTabs) {
-      const tabs = JSON.parse(rawTabs) as Array<{ type?: unknown; directory?: unknown }>;
-      if (Array.isArray(tabs)) {
-        for (let i = tabs.length - 1; i >= 0; i--) {
-          const d = tabs[i]?.directory;
-          if (typeof d === "string" && d.startsWith("/")) return d;
-        }
+    // Bounded `tabs.recent` fallback: only when the recent tab is the page we
+    // are actually on (same origin + pathname), i.e. the new-session page that
+    // has no session id yet. The old global `tabs` fallback is gone — it could
+    // name a DIFFERENT session's workspace.
+    const rawRecent = localStorage.getItem(TABS_RECENT_KEY);
+    if (rawRecent) {
+      const recent = JSON.parse(rawRecent) as { key?: unknown };
+      if (typeof recent?.key === "string" && recent.key === `${origin}\n${pathname}`) {
+        const entry = info[recent.key];
+        if (typeof entry?.directory === "string" && entry.directory.startsWith("/")) return entry.directory;
       }
     }
     return "";
@@ -874,6 +1036,19 @@ function decodeBase64(value: string): string {
 }
 
 /**
+ * Rune Web renders the active agent as "Choose agent: Build" on the composer
+ * button. Return the part after the colon so the daemon gets a real agent id,
+ * not a mock identity. A bare id ("build") passes through unchanged.
+ */
+export function parseAgentLabel(text: string): string | undefined {
+  const value = text.replace(/^choose agent\s*:\s*/i, "").trim();
+  if (!value || /^choose agent$/i.test(value)) return undefined;
+  const name = value.split(/[\s·,]+/)[0];
+  // Canonical ids are lowercase; Rune capitalises the display label.
+  return name.toLowerCase();
+}
+
+/**
  * Read the live agent and model currently selected in OpenCode Web V2's UI.
  *
  * OpenCode Web V2 keeps uncommitted changes on an existing session in
@@ -893,10 +1068,19 @@ export function resolveUiMeta(
 
   try {
     if (typeof document !== "undefined") {
-      domAgent =
-        document.querySelector<HTMLElement>('button[aria-label="Choose agent"]')?.textContent?.trim() ||
-        document.querySelector<HTMLElement>('[data-component="prompt-agent-control"]')?.textContent?.trim() ||
-        undefined;
+      // Rune Web renders the active agent as "Choose agent: Build" on a button
+      // whose aria-label/description carries the label. Parse the name after the
+      // colon so the daemon receives a real agent id, never a mock identity.
+      const agentButton =
+        document.querySelector<HTMLElement>('button[aria-label="Choose agent"]') ||
+        document.querySelector<HTMLElement>('button[aria-label^="Choose agent"]') ||
+        document.querySelector<HTMLElement>('button[aria-description^="Choose agent"]') ||
+        document.querySelector<HTMLElement>('[data-component="prompt-agent-control"]');
+      const agentText = agentButton?.textContent?.trim() || agentButton?.getAttribute("aria-label") || agentButton?.getAttribute("aria-description") || "";
+      // Inlined (not a helper call): this function is extracted standalone by
+      // the unit tests, so it cannot rely on an outer symbol.
+      const parsed = agentText.replace(/^choose agent\s*:\s*/i, "").trim();
+      domAgent = !parsed || /^choose agent$/i.test(parsed) ? undefined : parsed.split(/[\s·,]+/)[0].toLowerCase();
       const domModel = document.querySelector<HTMLElement>('button[data-action="composer-model"]')?.textContent?.trim();
       if (domModel) modelLabel = domModel;
     }
@@ -1013,5 +1197,13 @@ export function regionalize(code: string): string {
 const scope = globalThis as Global;
 scope[STATE_KEY]?.destroy();
 const app = new CockpitApp();
-scope[STATE_KEY] = { destroy: () => app.destroy(), logs: () => log.records(), version: typeof __VERSION__ === "string" ? __VERSION__ : "dev" };
+scope[STATE_KEY] = {
+  destroy: () => app.destroy(),
+  logs: () => log.records(),
+  version: typeof __VERSION__ === "string" ? __VERSION__ : "dev",
+  // Live debug hook: read the workspace exactly as the plugin resolves it, so a
+  // browser check can validate the new-session flow before the user speaks.
+  directory: () => resolveWorkspaceDirectory(sessionIdFromLocation()),
+  speak: (text) => app.debugSpeak(text),
+};
 void app.start();

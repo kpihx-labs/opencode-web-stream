@@ -34,6 +34,8 @@ export type UiState = {
   lang: string;
   /** True when live cannot start server-side: new session, no known directory. */
   noDir: boolean;
+  /** Short id of the session the cockpit is following (mismatch detection). */
+  sessionLabel?: string;
 };
 
 const STYLE_ID = "opencode-web-stream-style";
@@ -46,6 +48,12 @@ const COMPOSER_SELECTORS = [
   '[data-component="prompt-input"]',
 ].join(", ");
 
+const MODEL_GAP = 10;
+const SLOT_GAP = 8;
+const VOICE_SLOT = 58;
+const STREAM_SLOT = 60;
+const RESERVED = VOICE_SLOT + SLOT_GAP + STREAM_SLOT;
+
 const SPEAKER_ON_SVG = `<svg data-slot="icon-svg" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 6.2H5.2L8.7 3.2V12.8L5.2 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M11 5.6C11.75 6.3 12.15 7.15 12.15 8C12.15 8.85 11.75 9.7 11 10.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M12.9 3.9C14.1 5.05 14.7 6.45 14.7 8C14.7 9.55 14.1 10.95 12.9 12.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
 const SPEAKER_OFF_SVG = `<svg data-slot="icon-svg" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 6.2H5.2L8.7 3.2V12.8L5.2 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M11.2 5.8L14.4 10.2M14.4 5.8L11.2 10.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
 
@@ -55,8 +63,11 @@ export class Cockpit {
   private strip?: HTMLElement;
   private feed?: HTMLElement;
   private statusLabel?: HTMLElement;
+  private sessionBadge?: HTMLElement;
   private interimLine?: HTMLElement;
-  private injectBox?: HTMLElement;
+  private injectRow?: HTMLElement;
+  private injectCount?: HTMLElement;
+  private injectText = "";
   private levelBar?: HTMLElement;
   private pendingHeards: Array<{ row: HTMLElement; raw: string }> = [];
   private readonly announcedSayIds = new Set<string>();
@@ -65,7 +76,7 @@ export class Cockpit {
   private composer?: HTMLElement;
   private mountParent?: HTMLElement;
   private injectTimer?: number;
-  private expanded = false;
+  private collapsed = false;
   /** True while paint() writes, so the observer ignores what those writes queue. */
   private painting = false;
   private attachScheduled = false;
@@ -121,8 +132,9 @@ export class Cockpit {
   }
 
   private attach() {
-    const composer = document.querySelector<HTMLElement>(COMPOSER_SELECTORS);
-    const target = resolveVisibleMount(composer);
+    const runeComposer = document.getElementById("composer");
+    const composer = runeComposer ?? document.querySelector<HTMLElement>(COMPOSER_SELECTORS);
+    const target = runeComposer ? this.ensureBarDock(runeComposer) : resolveVisibleMount(composer);
     if (!target) return;
     this.composer = composer ?? target.actions;
 
@@ -177,14 +189,45 @@ export class Cockpit {
     this.paint();
   }
 
+  /**
+   * Independent Stream slot on Rune Web's #composer row. Geometry derives only
+   * from native agent/model/send buttons plus fixed constants — no Voice DOM.
+   */
+  private ensureBarDock(composer: HTMLElement): { actions: HTMLElement; anchor: Element | null; mobile: boolean } {
+    let dock = composer.querySelector<HTMLElement>('[data-ows="bar"]');
+    if (!dock) {
+      dock = document.createElement("div");
+      dock.dataset.ows = "bar";
+      dock.style.cssText =
+        "position:absolute;top:53px;height:28px;display:flex;align-items:center;gap:4px;pointer-events:auto;z-index:5;color:#a1a1aa";
+      composer.appendChild(dock);
+    }
+    dock.style.width = `${STREAM_SLOT}px`;
+    const kids = [...composer.children] as HTMLElement[];
+    const model = kids.find((el) => (el.textContent ?? "").startsWith("Choose model"));
+    const send = kids.find(
+      (el) => (el.textContent ?? "").trim() === "Send" || el.getAttribute("aria-label") === "Send",
+    );
+    let base = model ? model.offsetLeft + model.offsetWidth + MODEL_GAP : 220;
+    if (send && base + RESERVED > send.offsetLeft - 6) {
+      base = Math.max(8, send.offsetLeft - 6 - RESERVED);
+    }
+    dock.style.left = `${base + VOICE_SLOT + SLOT_GAP}px`;
+    return { actions: dock, anchor: null, mobile: false };
+  }
+
   private mountStripNear(composer: HTMLElement) {
     this.ensureStrip();
     if (!this.strip) return;
+    // Rune Web's #composer is the real prompt bar. Dock the strip to it so the
+    // feed sits ABOVE the prompt, never on top of it.
+    const isRuneComposer = composer.id === "composer";
     const dock = composer.closest<HTMLElement>('[data-slot="composer-morph"], [data-component="session-composer-dock"]');
-    if (dock) {
-      if (getComputedStyle(dock).position === "static") dock.style.position = "relative";
+    if (dock || isRuneComposer) {
+      const host = dock ?? composer;
+      if (getComputedStyle(host).position === "static") host.style.position = "relative";
       this.strip.classList.add("ows-strip-docked");
-      if (this.strip.parentElement !== dock) dock.appendChild(this.strip);
+      if (this.strip.parentElement !== host) host.appendChild(this.strip);
     } else {
       this.strip.classList.remove("ows-strip-docked");
       if (this.strip.parentElement !== document.body) document.body.appendChild(this.strip);
@@ -202,21 +245,21 @@ export class Cockpit {
           <div class="ows-meter"><span class="ows-meter-fill"></span></div>
           <span class="ows-status-dot"></span>
           <span class="ows-status-label">Live</span>
+          <span class="ows-session-badge" title="Session suivie" hidden></span>
         </div>
-        <div class="ows-actions">
+        <div class="ows-actions" data-stream-controls>
           <button type="button" class="ows-chip ows-chip-stt" data-act="stt" title="Moteur STT : cliquer pour basculer Hex (local) ↔ Web (online)">stt:hex</button>
           <button type="button" class="ows-chip ows-chip-lang" data-act="lang" title="Langue écoutée : cliquer pour changer">auto</button>
           <button type="button" class="ows-chip" data-act="repeat" title="Répéter la dernière phrase">redire</button>
           <button type="button" class="ows-chip" data-act="digest" title="Lecture complète ou résumée">résumé</button>
           <button type="button" class="ows-chip ows-chip-stop" data-act="stop" title="Couper la voix">stop</button>
           <button type="button" class="ows-chip" data-act="clear" title="Vider l'historique streamer">effacer</button>
-          <button type="button" class="ows-chip ows-chip-expand" data-act="expand" title="Agrandir / réduire l'historique">▴</button>
+          <button type="button" class="ows-chip ows-chip-expand" data-act="collapse" title="Replier la bande stream">↑</button>
         </div>
       </div>
-      <div class="ows-feed" hidden></div>
+      <div class="ows-feed"></div>
       <div class="ows-live-footer">
         <p class="ows-interim" hidden></p>
-        <div class="ows-inject" hidden></div>
       </div>`;
     strip.addEventListener("click", (event) => {
       const action = (event.target as HTMLElement).closest<HTMLElement>("[data-act]")?.dataset.act;
@@ -226,14 +269,14 @@ export class Cockpit {
       else if (action === "lang") this.callbacks.onCycleLang();
       else if (action === "stt") this.callbacks.onToggleSttMode();
       else if (action === "clear") this.clearFeed();
-      else if (action === "expand") this.toggleExpanded();
+      else if (action === "collapse") this.toggleCollapsed();
     });
     document.body.appendChild(strip);
     this.strip = strip;
     this.feed = strip.querySelector<HTMLElement>(".ows-feed")!;
     this.statusLabel = strip.querySelector<HTMLElement>(".ows-status-label")!;
+    this.sessionBadge = strip.querySelector<HTMLElement>(".ows-session-badge")!;
     this.interimLine = strip.querySelector<HTMLElement>(".ows-interim")!;
-    this.injectBox = strip.querySelector<HTMLElement>(".ows-inject")!;
     this.levelBar = strip.querySelector<HTMLElement>(".ows-meter-fill")!;
   }
 
@@ -265,10 +308,11 @@ export class Cockpit {
       if (this.muteButton) {
         const title = muted ? "Narration coupée" : "Narration active";
         this.muteButton.classList.toggle("is-muted", muted);
-        this.muteButton.hidden = !live;
+        this.muteButton.classList.toggle("is-idle", !live);
         setAttr(this.muteButton, "title", title);
         setAttr(this.muteButton, "aria-label", title);
         setAttr(this.muteButton, "aria-pressed", String(muted));
+        setAttr(this.muteButton, "aria-disabled", String(!live));
         const nextHtml = muted ? SPEAKER_OFF_SVG : SPEAKER_ON_SVG;
         if (this.muteButton.dataset.icon !== (muted ? "off" : "on")) {
           this.muteButton.dataset.icon = muted ? "off" : "on";
@@ -276,8 +320,9 @@ export class Cockpit {
         }
       }
       this.composer?.classList.toggle("ows-composer-live", live);
+      if (!live) this.collapsed = false;
       this.strip?.classList.toggle("is-visible", live);
-      this.strip?.classList.toggle("is-expanded", this.expanded);
+      this.strip?.classList.toggle("is-collapsed", this.collapsed);
       if (this.strip) setAttr(this.strip, "data-state", live ? state : "off");
       if (this.statusLabel) {
         const labels: Record<LiveState, string> = {
@@ -290,6 +335,11 @@ export class Cockpit {
           away: "veille",
         };
         setText(this.statusLabel, live ? labels[state] : "éteint");
+      }
+      if (this.sessionBadge) {
+        const label = this.state.sessionLabel ?? "";
+        setText(this.sessionBadge, label);
+        this.sessionBadge.hidden = !label;
       }
       const sttChip = this.strip?.querySelector<HTMLElement>('[data-act="stt"]');
       if (sttChip) {
@@ -304,10 +354,11 @@ export class Cockpit {
             : "STT navigateur (online) — cliquer pour passer sur Hex local (Orukeet)",
         );
       }
-      const expandChip = this.strip?.querySelector<HTMLElement>('[data-act="expand"]');
-      if (expandChip) {
-        setText(expandChip, this.expanded ? "▾" : "▴");
-        expandChip.classList.toggle("is-on", this.expanded);
+      const collapseChip = this.strip?.querySelector<HTMLElement>('[data-act="collapse"]');
+      if (collapseChip) {
+        setText(collapseChip, this.collapsed ? "↓" : "↑");
+        collapseChip.classList.toggle("is-on", !this.collapsed);
+        setAttr(collapseChip, "title", this.collapsed ? "Déplier la bande stream" : "Replier la bande stream");
       }
       const digestChip = this.strip?.querySelector<HTMLElement>('[data-act="digest"]');
       digestChip?.classList.toggle("is-on", digest);
@@ -362,6 +413,10 @@ export class Cockpit {
   private clearFeed() {
     if (!this.feed) return;
     this.pendingHeards = [];
+    this.injectRow = undefined;
+    this.injectCount = undefined;
+    if (this.injectTimer) window.clearInterval(this.injectTimer);
+    this.injectTimer = undefined;
     this.painting = true;
     try {
       this.feed.innerHTML = "";
@@ -373,8 +428,8 @@ export class Cockpit {
     }
   }
 
-  private toggleExpanded() {
-    this.expanded = !this.expanded;
+  private toggleCollapsed() {
+    this.collapsed = !this.collapsed;
     this.paint();
   }
 
@@ -432,23 +487,32 @@ export class Cockpit {
     this.appendEntry("say", `<span class="ows-tag ows-tag-say">je dis</span> ${escapeHtml(text)}`);
   }
 
-  /** Show an injection about to be sent, with a countdown and a way out. */
+  /** Show an injection as ONE ordinary feed row, with cancel + countdown inline. */
   showInject(injectId: string, text: string, mode: "queue" | "interrupt", executeAt: number) {
-    if (!this.injectBox) return;
-    this.injectBox.hidden = false;
-    const label = mode === "interrupt" ? "j'interromps et j'envoie" : "j'envoie";
-    this.injectBox.innerHTML = `
-      <span class="ows-tag ows-tag-inject">${label}</span>
-      <span class="ows-inject-text">${escapeHtml(text)}</span>
-      <button type="button" class="ows-chip ows-chip-cancel">annuler <span class="ows-count"></span></button>`;
-    this.appendEntry("inject", `<span class="ows-tag ows-tag-inject">${label}</span> ${escapeHtml(text)}`);
-    const cancel = this.injectBox.querySelector<HTMLButtonElement>(".ows-chip-cancel")!;
-    cancel.addEventListener("click", () => this.callbacks.onCancelInject(injectId));
-    const count = cancel.querySelector<HTMLElement>(".ows-count")!;
     if (this.injectTimer) window.clearInterval(this.injectTimer);
+    this.injectTimer = undefined;
+    this.injectText = text;
+    const label = mode === "interrupt" ? "j'interromps et j'envoie" : "j'envoie";
+    const html = `<span class="ows-tag ows-tag-inject">${label}</span> <span class="ows-inject-text">${escapeHtml(text)}</span><button type="button" class="ows-chip ows-chip-cancel">annuler <span class="ows-count"></span></button>`;
+    const body = this.injectRow?.isConnected ? this.injectRow.querySelector<HTMLElement>(".ows-entry-body") : undefined;
+    if (body) {
+      this.painting = true;
+      try {
+        body.innerHTML = html;
+      } finally {
+        queueMicrotask(() => {
+          this.painting = false;
+        });
+      }
+    } else {
+      this.injectRow = this.appendEntry("inject", html);
+    }
+    const cancel = this.injectRow?.querySelector<HTMLButtonElement>(".ows-chip-cancel");
+    cancel?.addEventListener("click", () => this.callbacks.onCancelInject(injectId));
+    this.injectCount = cancel?.querySelector<HTMLElement>(".ows-count") ?? undefined;
     const tick = () => {
       const left = Math.max(0, executeAt - Date.now());
-      count.textContent = left > 0 ? `${(left / 1000).toFixed(1)}s` : "";
+      if (this.injectCount) this.injectCount.textContent = left > 0 ? `${(left / 1000).toFixed(1)}s` : "";
       if (left <= 0 && this.injectTimer) {
         window.clearInterval(this.injectTimer);
         this.injectTimer = undefined;
@@ -458,13 +522,26 @@ export class Cockpit {
     this.injectTimer = window.setInterval(tick, 100);
   }
 
+  /** Replace the pending feed row with its final state — never a footer box. */
   hideInject(note?: string) {
     if (this.injectTimer) window.clearInterval(this.injectTimer);
     this.injectTimer = undefined;
-    if (note) this.appendEntry("note", `<span class="ows-tag ows-tag-inject">${escapeHtml(note)}</span>`);
-    else this.appendEntry("note", `<span class="ows-tag ows-tag-inject">envoyé ✓</span>`);
-    if (!this.injectBox) return;
-    this.injectBox.hidden = true;
+    const label = "envoyé ✓";
+    const body = this.injectRow?.isConnected ? this.injectRow.querySelector<HTMLElement>(".ows-entry-body") : undefined;
+    if (body) {
+      this.painting = true;
+      try {
+        body.innerHTML = `<span class="ows-tag ows-tag-inject">${label}</span> ${escapeHtml(this.injectText)}`;
+      } finally {
+        queueMicrotask(() => {
+          this.painting = false;
+        });
+      }
+    } else {
+      this.appendEntry("note", `<span class="ows-tag ows-tag-inject">${label}</span>`);
+    }
+    this.injectRow = undefined;
+    this.injectCount = undefined;
   }
 
   destroy() {
@@ -563,7 +640,12 @@ function injectStyle() {
       -webkit-tap-highlight-color: transparent;
       transition: color .16s ease, background .16s ease, border-color .16s ease, box-shadow .16s ease;
     }
-    .ows-mute[hidden] { display: none; }
+    .ows-mute.is-idle { opacity: .35; pointer-events: none; }
+    [data-ows="bar"] {
+      position: absolute; top: 53px; height: 28px;
+      display: flex; align-items: center; gap: 4px;
+      pointer-events: auto; z-index: 5; color: #a1a1aa;
+    }
     .ows-button:hover, .ows-mute:hover { opacity: 1; color: var(--v2-text-text-base, currentColor); background: rgba(128, 128, 128, .14); }
     .ows-button:focus-visible, .ows-mute:focus-visible { outline: 2px solid #0ea5b7; outline-offset: 1px; opacity: 1; }
     .ows-mute.is-muted { opacity: .9; color: #f59e0b; background: rgba(245,158,11,.12); border-color: rgba(245,158,11,.35); }
@@ -618,17 +700,22 @@ function injectStyle() {
     }
     .ows-strip.is-visible { transform: translateX(-50%) translateY(0); opacity: 1; pointer-events: auto; }
     .ows-strip.ows-strip-docked.is-visible { transform: translateY(0); }
-    .ows-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px;
-      border-bottom: 1px solid var(--v2-border-border-muted, rgba(128,128,128,.16)); }
-    .ows-header-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .ows-strip.is-collapsed { width: max-content; max-width: 100%; }
+    .ows-strip.ows-strip-docked.is-collapsed { right: auto; width: max-content; max-width: 100%; }
+    .ows-strip.is-collapsed .ows-feed, .ows-strip.is-collapsed .ows-live-footer { display: none; }
+    .ows-strip.is-collapsed .ows-header { border-bottom: 0; }
+    .ows-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px;
+      flex-wrap: nowrap; border-bottom: 1px solid var(--v2-border-border-muted, rgba(128,128,128,.16)); }
+    .ows-header-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 0 0 auto; order: 0; }
     .ows-status-dot { width: 7px; height: 7px; border-radius: 999px; background: #0ea5b7; flex: 0 0 auto; }
     .ows-strip[data-state="speaking"] .ows-status-dot { background: #7c3aed; }
     .ows-strip[data-state="thinking"] .ows-status-dot { background: #d97706; }
     .ows-strip[data-state="waiting_user"] .ows-status-dot { background: #dc2626; }
     .ows-status-label { font-size: 11px; font-weight: 500; color: var(--v2-text-text-muted, inherit); white-space: nowrap; }
-    .ows-feed { max-height: 84px; overflow-y: auto; overscroll-behavior: contain; padding: 4px 8px; display: grid; gap: 3px;
+    .ows-session-badge { font-size: 10px; font-family: ui-monospace, monospace; padding: 1px 5px; border-radius: 8px; background: var(--v2-surface-raised, rgba(127,127,127,.15)); color: var(--v2-text-text-muted, inherit); white-space: nowrap; }
+    .ows-session-badge[hidden] { display: none; }
+    .ows-feed { max-height: 120px; overflow-y: auto; overscroll-behavior: contain; padding: 4px 8px; display: grid; gap: 3px;
       scrollbar-width: thin; }
-    .ows-strip.is-expanded .ows-feed { max-height: 200px; }
     .ows-feed[hidden] { display: none; }
     .ows-entry { display: flex; align-items: baseline; gap: 6px; font-size: 11.5px; line-height: 1.35; }
     .ows-time { font-family: var(--font-family-mono, ui-monospace, monospace); font-size: 10px; opacity: .5; flex: 0 0 auto; }
@@ -647,10 +734,19 @@ function injectStyle() {
     .ows-raw { color: var(--v2-text-text-muted, inherit); opacity: .7; text-decoration: line-through dotted; }
     .ows-arrow { color: var(--v2-text-text-muted, inherit); opacity: .65; margin: 0 3px; }
     .ows-decision { color: var(--v2-text-text-muted, inherit); opacity: .72; font-size: 11px; margin-left: 6px; font-family: var(--font-family-mono, ui-monospace, monospace); }
-    .ows-inject { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .ows-inject-text { font-weight: 500; }
+    .ows-entry-inject .ows-entry-body { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px; }
+    .ows-inject-text { font-weight: 500; min-width: 0; }
+    .ows-chip-cancel { margin-left: auto; }
 
-    .ows-actions { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+    .ows-actions { display: flex; flex-wrap: nowrap; gap: 6px; align-items: center; justify-content: flex-end; min-width: 0; }
+    .ows-actions > * { flex: 0 0 auto; }
+    .ows-chip-stt { order: 1; }
+    .ows-chip-lang { order: 2; }
+    [data-act="repeat"] { order: 3; }
+    [data-act="digest"] { order: 4; }
+    [data-act="stop"] { order: 5; }
+    [data-act="clear"] { order: 6; }
+    .ows-chip-expand { order: 7; }
     .ows-chip { font: inherit; font-size: 11px; padding: 2px 7px; border-radius: 7px; cursor: pointer;
       background: var(--v2-background-bg-layer-02, transparent); color: var(--v2-text-text-muted, inherit);
       border: 1px solid var(--v2-border-border-muted, rgba(128,128,128,.22));
@@ -665,8 +761,9 @@ function injectStyle() {
       .ows-strip { left: 8px; right: 8px; transform: translateY(140%); width: auto; max-width: none; }
       .ows-strip.ows-strip-docked { left: 8px; right: 8px; bottom: calc(100% + 6px); }
       .ows-strip.is-visible { transform: translateY(0); }
-      .ows-header { flex-wrap: wrap; gap: 6px; padding: 6px 8px; }
-      .ows-actions { width: 100%; justify-content: flex-end; }
+      .ows-header { flex-wrap: nowrap; gap: 6px; padding: 6px 8px; }
+      .ows-actions { width: 100%; justify-content: flex-end; overflow-x: auto; scrollbar-width: none; }
+      .ows-strip.is-collapsed { left: 8px; right: auto; width: max-content; }
       .ows-feed { max-height: 72px; }
     }
     @media (prefers-reduced-motion: reduce) {

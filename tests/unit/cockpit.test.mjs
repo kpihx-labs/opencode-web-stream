@@ -80,6 +80,69 @@ test("the noise floor tracks the room rather than a fixed threshold", () => {
   assert.ok(noiseFloor(withSpeech) < -55);
 });
 
+/** Source of a bundled function, to inject as a dependency of extract(). */
+function extractSource(name) {
+  const start = bundle.indexOf(`function ${name}(`);
+  assert.ok(start > 0, `${name} not found in the bundle`);
+  let depth = 0;
+  let i = bundle.indexOf("{", start);
+  for (; i < bundle.length; i++) {
+    if (bundle[i] === "{") depth++;
+    else if (bundle[i] === "}") {
+      depth--;
+      if (depth === 0) break;
+    }
+  }
+  return bundle.slice(start, i + 1);
+}
+
+test("a root-url new session resolves its directory from the rendered draft, not from storage", () => {
+  // This is the exact situation that broke: bare root URL, no ?draftId=, and
+  // tabs.recent pointing at another session. Only the DOM knows the workspace.
+  const deps = ["directoryFromLocation", "directoryFromDraft", "directoryFromV2Tabs", "directoryFromDom"]
+    .map(extractSource)
+    .join("\n");
+  const resolve = extract("resolveWorkspaceDirectory", deps);
+  const leaf = (text) => ({ children: [], textContent: text, closest: () => null });
+  globalThis.location = { pathname: "/", search: "", origin: "https://example.test" };
+  globalThis.localStorage = { length: 0, key: () => null, getItem: () => null };
+  globalThis.document = {
+    getElementById: () => ({ querySelectorAll: () => [leaf(""), leaf("New session"), leaf("/home/kpihx/Labs")] }),
+  };
+  try {
+    assert.equal(resolve(""), "/home/kpihx/Labs");
+  } finally {
+    delete globalThis.location;
+    delete globalThis.localStorage;
+    delete globalThis.document;
+  }
+});
+
+test("directoryFromDom reads the workspace path rendered on the new-session draft", () => {
+  const directoryFromDom = extract("directoryFromDom");
+  const leaf = (text, ours = false) => ({
+    children: [],
+    textContent: text,
+    closest: (sel) => (ours && sel === "[data-opencode-stream]" ? {} : null),
+  });
+  const panel = {
+    querySelectorAll: () => [
+      leaf(""),
+      leaf("New session"),
+      leaf("/home/kpihx/Labs"),
+      leaf("/tmp/ours", true),
+    ],
+  };
+  globalThis.document = {
+    getElementById: (id) => (id === "panel-body" ? panel : null),
+  };
+  try {
+    assert.equal(directoryFromDom(), "/home/kpihx/Labs");
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("the session id is read from both opencode web route shapes", () => {
   const sessionIdFromLocation = extract("sessionIdFromLocation");
   assert.equal(sessionIdFromLocation("/session/ses_abc123"), "ses_abc123");

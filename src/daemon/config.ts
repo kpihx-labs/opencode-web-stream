@@ -14,6 +14,8 @@ export type Config = {
   port: number;
   dataDir: string;
   logLevel: "debug" | "info" | "warn" | "error";
+  /** Main session agent used when the cockpit cannot report one (config default_agent: build). */
+  defaultAgent: string;
   opencode: {
     url: string;
     username: string;
@@ -118,6 +120,7 @@ export const DEFAULTS: Config = {
   port: 8765,
   dataDir: join(homedir(), ".local", "share", "opencode-web-stream"),
   logLevel: "debug",
+  defaultAgent: "build",
   opencode: {
     url: "http://127.0.0.1:49374",
     username: "opencode",
@@ -269,6 +272,7 @@ function applyEnv(cfg: Config, env: NodeJS.ProcessEnv) {
   if (env.OPENCODE_WEB_STREAM_PORT) cfg.port = Number(env.OPENCODE_WEB_STREAM_PORT);
   if (env.OPENCODE_WEB_STREAM_DATA) cfg.dataDir = env.OPENCODE_WEB_STREAM_DATA;
   if (env.OPENCODE_WEB_STREAM_LOG) cfg.logLevel = env.OPENCODE_WEB_STREAM_LOG as Config["logLevel"];
+  if (env.OPENCODE_DEFAULT_AGENT) cfg.defaultAgent = env.OPENCODE_DEFAULT_AGENT;
   if (env.OPENCODE_URL) cfg.opencode.url = env.OPENCODE_URL;
   else if (env.OPENCODE_WEB_PORT) cfg.opencode.url = `http://127.0.0.1:${env.OPENCODE_WEB_PORT}`;
   if (env.OPENCODE_SERVER_PASSWORD) cfg.opencode.password = env.OPENCODE_SERVER_PASSWORD;

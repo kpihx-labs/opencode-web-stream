@@ -393,7 +393,7 @@ test("encodeWav16k builds a valid 16 kHz mono RIFF WAV blob", async () => {
 test("VoicePlayer preserves pausedItem on interrupt so resume continues without dropping mid-sentence", () => {
   assert.match(bundle, /pausedItem/);
   assert.match(bundle, /resumeOffsetSec/);
-  assert.match(bundle, /max-height:\s*84px/);
+  assert.match(bundle, /max-height:\s*120px/);
   assert.match(bundle, /using daemon transcription \+ browser live interim/);
 });
 

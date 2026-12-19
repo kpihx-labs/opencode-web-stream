@@ -9,6 +9,13 @@
 
 export const PROTOCOL_VERSION = 5;
 
+/**
+ * When a new voice turn arrives while the speaker is still reading the previous
+ * one, the old utterance is accelerated to finish inside this window rather than
+ * cut. A bounded handoff is the only way the speaker changes without a gap.
+ */
+export const VOICE_HANDOFF_MS = 450;
+
 /** Lifecycle of one live session, mirrored on both sides. */
 export type LiveState =
   | "idle"
@@ -99,6 +106,12 @@ export type ServerMessage =
   /** An injection is scheduled; the cockpit shows it and may cancel it before `executeAt`. */
   | { type: "inject_pending"; sessionID: string; injectId: string; text: string; mode: "queue" | "interrupt"; executeAt: number }
   | { type: "inject_done"; sessionID: string; injectId: string; ok: boolean; error?: string }
+  /**
+   * A new-session voice turn: type the recognized words into OpenCode Web's
+   * composer and press Send. The web app — not the daemon — owns session
+   * creation, so no orphan streamer binding is left behind.
+   */
+  | { type: "inject_composer"; sessionID: string; text: string }
   /** Ask the cockpit to stop listening/speaking entirely (mute toggled remotely). */
   | { type: "control"; sessionID: string; action: ControlAction }
   /** Echo of what the daemon understood, for the subtitle strip. */

@@ -1,4 +1,4 @@
-import { SPEECH_PRIORITY, type SpeechKind, type Utterance } from "../../shared/protocol.js";
+import { SPEECH_PRIORITY, VOICE_HANDOFF_MS, type SpeechKind, type Utterance } from "../../shared/protocol.js";
 import { log } from "../log.js";
 import { postTts, type TtsBoundary, type TtsPayload } from "../net.js";
 
@@ -49,7 +49,7 @@ export type PlayerOptions = {
 
 export class VoicePlayer {
   private queue: QueueItem[] = [];
-  private current?: { item: QueueItem; startedAt: number; stop: (completed: boolean, pause?: boolean) => void };
+  private current?: { item: QueueItem; startedAt: number; stop: (completed: boolean, pause?: boolean) => void; handoff: (maxMs: number) => void };
   private pausedItem?: QueueItem;
   private context?: AudioContext;
   private destination?: MediaStreamAudioDestinationNode;
@@ -150,14 +150,21 @@ export class VoicePlayer {
 
   enqueue(utterance: Utterance) {
     if (utterance.streamId && this.deadStreams.has(utterance.streamId)) return;
+    const playing = this.current;
+    // Only a genuinely new voice turn takes over the speaker. Signals
+    // (permissions, beats, system notices) never cut it — they just queue.
+    const freshVoice =
+      utterance.kind === "reply" &&
+      (!utterance.streamId || utterance.streamId !== playing?.item.utterance.streamId);
     const item: QueueItem = { utterance, enqueuedAt: Date.now() };
     this.queue.push(item);
     this.sortQueue();
     this.prefetch();
-    // A strictly more urgent item interrupts what is playing.
-    if (this.current && SPEECH_PRIORITY[utterance.kind] > SPEECH_PRIORITY[this.current.item.utterance.kind]) {
-      log.debug("preempting", this.current.item.utterance.kind, "for", utterance.kind);
-      this.current.stop(false);
+    if (playing && freshVoice) {
+      // Hand off: accelerate the old utterance so it finishes inside a fixed
+      // window before the new voice starts. Never an abrupt cut.
+      log.debug("voice handoff", { from: playing.item.utterance.kind, maxMs: VOICE_HANDOFF_MS });
+      playing.handoff(VOICE_HANDOFF_MS);
     }
     void this.pump();
   }
@@ -308,6 +315,19 @@ export class VoicePlayer {
           }
           finish(completed, pause);
         },
+        handoff: (maxMs) => {
+          if (settled) return;
+          // Speed the tail up so it finishes inside the window, then a hard
+          // deadline guarantees the new voice starts on time — no silent gap.
+          const remaining = Math.max(0, buffer.duration - baseOffsetSec - (context.currentTime - startedAt) * source.playbackRate.value);
+          const accelerated = Math.min(4, Math.max(source.playbackRate.value, remaining / Math.max(0.05, maxMs / 1000)));
+          try {
+            source.playbackRate.setValueAtTime(accelerated, context.currentTime);
+          } catch {
+            // playbackRate already at its ceiling
+          }
+          window.setTimeout(() => finish(true), maxMs + 20);
+        },
       };
       try {
         const wasAnnounced = Boolean(item.announced);
@@ -355,6 +375,12 @@ export class VoicePlayer {
             // ignore
           }
           finish(completed);
+        },
+        handoff: (maxMs) => {
+          if (settled) return;
+          // The browser voice cannot change speed mid-utterance; bound its tail
+          // so the next voice starts within the fixed window without a cut.
+          window.setTimeout(() => finish(true), maxMs + 20);
         },
       };
       const speakNext = (index: number) => {

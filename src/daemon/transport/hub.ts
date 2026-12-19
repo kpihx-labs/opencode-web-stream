@@ -352,8 +352,8 @@ export class Hub implements Outbound {
         return;
       }
       if (req.method === "POST" && path === "/api/transcript") {
-        const body = (await readJson(req)) as { sessionID: string; text: string; bargeIn?: boolean; lang?: string };
-        const decision = await this.orchestrator.onTranscript(body.sessionID, body.text, { bargeIn: Boolean(body.bargeIn), lang: body.lang });
+        const body = (await readJson(req)) as { sessionID: string; text: string; bargeIn?: boolean; lang?: string; directory?: string };
+        const decision = await this.orchestrator.onTranscript(body.sessionID, body.text, { bargeIn: Boolean(body.bargeIn), lang: body.lang, directory: body.directory });
         json(res, 200, { decision });
         return;
       }

@@ -161,7 +161,9 @@ server.on("upgrade", (clientReq, clientSocket, clientHead) => {
       ? { host: actualTargetHost, port: actualTargetPort, servername: actualTargetHost }
       : { host: actualTargetHost, port: actualTargetPort },
     () => {
-      const hostHeader = isStreamWs ? `${streamHost}:${streamPort}` : targetUrl.host;
+      const hostHeader = isStreamWs
+        ? `${streamHost}:${streamPort}`
+        : (clientReq.headers.host || targetUrl.host);
       const lines = [
         `${clientReq.method} ${actualTargetUrlPath} HTTP/${clientReq.httpVersion}`,
         `Host: ${hostHeader}`,

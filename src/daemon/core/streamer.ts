@@ -200,13 +200,11 @@ export class StreamerSession {
             this.inflight.controller.abort(new Error("superseded"));
           }
         }
-        // Voice and blocked events jump the queue and preempt a running beat or digest.
+        // Only a new user voice may supersede an older voice request. Permission
+        // and other signals queue politely: they never stop the stream or the speaker.
         const idx = this.queue.findIndex((j) => j.kind === "beat");
         if (idx >= 0) this.queue.splice(idx, 0, job);
         else this.queue.push(job);
-        if (this.inflight?.job.kind === "beat" || this.inflight?.job.kind === "digest") {
-          this.inflight.controller.abort(new Error("preempted"));
-        }
       }
       void this.pump();
     });
@@ -328,6 +326,19 @@ export class StreamerSession {
       this.log.info("streamer session summarized", { streamer: streamerID });
     } catch (e) {
       this.log.warn("streamer summarize failed", { error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  /** Stop everything now: queued jobs, the in-flight model call, and the server generation. */
+  abortAll(reason = "aborted") {
+    for (const job of this.queue) {
+      job.resolve({ text: "", aborted: true, superseded: false, timedOut: false, streamerID: "" });
+    }
+    this.queue = [];
+    if (this.inflight) {
+      const streamerID = this.registry.binding(this.mainSessionID)?.streamerID ?? "";
+      this.inflight.controller.abort(new Error(reason));
+      if (streamerID) this.client.abort(streamerID, this.directory).catch(() => undefined);
     }
   }
 

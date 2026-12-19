@@ -73,6 +73,8 @@ export type Session = {
   status: SessionStatus["type"];
   phase: LiveState;
   live: boolean;
+  /** Explicit user intent: only a cockpit button sets this; STT never re-enables live. */
+  liveRequested: boolean;
   userPrompt: string;
   userPromptAt: number;
   lastAnswer: string;
@@ -165,6 +167,7 @@ export class Orchestrator {
       status: "idle",
       phase: "idle",
       live: false,
+      liveRequested: false,
       userPrompt: "",
       userPromptAt: 0,
       lastAnswer: "",
@@ -312,6 +315,7 @@ export class Orchestrator {
       return this.snapshot(sessionID);
     }
     s.live = enabled;
+    s.liveRequested = enabled;
     if (enabled) {
       this.log.info("live on", { sessionID, directory: s.directory });
       await Promise.all([this.hydrate(s), this.lexiconFor(s.directory), this.ensureAgentDescriptions(s.directory)]);
@@ -330,7 +334,9 @@ export class Orchestrator {
       this.stopProgressTimer(s);
       s.beats.flush("phase");
       this.clearInject(s);
-      s.streamer?.dropBeats();
+      s.streamer?.abortAll("live_off");
+      s.inflightSpeech = undefined;
+      this.out.toSession(s.id, { type: "cancel", sessionID: s.id });
       this.setPhase(s, "idle");
     }
     return this.snapshot(sessionID);
@@ -474,7 +480,7 @@ export class Orchestrator {
   }
 
   private contextBlock(s: Session, lexicon: Lexicon | undefined): string {
-    const activeAgent = s.agent || "Colab";
+    const activeAgent = s.agent || this.cfg.defaultAgent;
     const lines = ["[CONTEXT]", `date: ${new Date().toISOString().slice(0, 16).replace("T", " ")}`, `session: ${s.title || s.id}`, `directory: ${s.directory}`];
     lines.push(`main agent you embody: ${activeAgent}`);
     const roleDesc = this.agentDescriptions.get(activeAgent.toLowerCase());
@@ -558,6 +564,24 @@ export class Orchestrator {
           if (this.isStreamer(info.id)) return;
           const s = this.ensureSession(info.id, info.directory || directory);
           this.applySessionInfo(s, info);
+          // A cockpit armed live on the new-session page just got a real
+          // session from the UI. Adopt it (never create a second one) and move
+          // the cockpit onto it. Guards: no subagent, not already materialised
+          // by a voice turn, and live was explicitly armed for this directory.
+          if (type === "session.created" && !info.parentID && !s.liveRequested && s.directory && this.pendingLive.has(s.directory)) {
+            this.pendingLive.delete(s.directory);
+            s.live = true;
+            s.liveRequested = true;
+            this.out.rebind(
+              "",
+              info.id,
+              { type: "navigate", sessionID: info.id, directory: s.directory, url: sessionUrl(s.directory, info.id) },
+              s.directory,
+            );
+            void this.startStreamer(s);
+            this.setPhase(s, s.status === "busy" ? "thinking" : "listening");
+            this.log.info("adopted new session for armed live", { sessionID: info.id, directory: s.directory });
+          }
           return;
         }
         case "session.deleted": {
@@ -1197,7 +1221,10 @@ export class Orchestrator {
     });
     if (s.inflightSpeech === speech) s.inflightSpeech = undefined;
     if (!result || result.aborted) {
-      if (speech.spoke) this.out.toSession(s.id, { type: "cancel", sessionID: s.id, streamId });
+      // A superseded voice is replaced by a newer one: the cockpit accelerates
+      // the old utterance to a clean finish, so cutting it here would reintroduce
+      // the very audio gap the handoff exists to avoid.
+      if (speech.spoke && !result?.superseded) this.out.toSession(s.id, { type: "cancel", sessionID: s.id, streamId });
       if (result?.superseded) return { decisions: [{ kind: "quiet" }], spoke: false, superseded: true };
       if (result?.timedOut) this.log.warn("streamer timed out", { kind, sessionID: s.id });
       return undefined;
@@ -1418,17 +1445,40 @@ export class Orchestrator {
   ): Promise<string> {
     const raw = text.trim();
     if (!raw) return "empty";
-    // No session yet: create one now, and move the cockpit onto it, so what
-    // follows lands in a conversation the user can actually see.
+    // A transcript may create a session ONLY when live was explicitly armed for
+    // this directory by the cockpit's live button (`pendingLive`). This keeps
+    // the documented new-session flow without letting a stray STT resurrect a
+    // streamer on an existing, live-off session.
     if (!sessionID) {
-      const created = await this.materialize(opts.directory, { agent: opts.agent, model: opts.model, modelLabel: opts.modelLabel });
-      if (!created) return "no-session";
-      sessionID = created;
+      const dir = opts.directory || [...this.pendingLive][0];
+      if (!dir || !this.pendingLive.has(dir)) return "no-session";
+      // New session: the browser owns session creation. Keep the same echo/noise
+      // triage as an established turn, then ask the cockpit to type the words
+      // into OpenCode Web's composer and press Send. Never materialize here —
+      // that created a daemon-side session and left an orphan streamer behind.
+      if (this.decision?.isReady) {
+        const triage = await this.decision.triageVoice(raw, {
+          speaking: opts.bargeIn,
+          busy: false,
+          hasScreenAnswer: false,
+        });
+        if (triage === "noise") {
+          this.out.toSession("", { type: "heard", sessionID: "", raw, corrected: raw, decision: "quiet(local)" });
+          return "quiet";
+        }
+        if (triage === "stop") {
+          this.out.toSession("", { type: "heard", sessionID: "", raw, corrected: raw, decision: "control:stop(local)" });
+          return "control:stop";
+        }
+      }
+      this.log.info("inject composer for a new session", { text: raw.slice(0, 120) });
+      this.out.toSession("", { type: "inject_composer", sessionID: "", text: raw });
+      this.out.toSession("", { type: "heard", sessionID: "", raw, corrected: raw, decision: "inject:composer" });
+      return "inject:composer";
     }
-    const s = this.sessions.get(sessionID) ?? this.ensureSession(sessionID, opts.directory ?? "");
-    if (!s.live) {
-      await this.setLive(sessionID, true, opts.directory, opts.lang, { agent: opts.agent, model: opts.model, modelLabel: opts.modelLabel });
-    } else if (opts.agent || opts.model || opts.modelLabel) {
+    const s = this.sessions.get(sessionID);
+    if (!s || !s.liveRequested || !s.live) return "live_off";
+    if (opts.agent || opts.model || opts.modelLabel) {
       await this.syncClientMeta(s, { agent: opts.agent, model: opts.model, modelLabel: opts.modelLabel }, { pushToServer: true });
     }
     if (!s.streamer) {
@@ -1475,7 +1525,7 @@ export class Orchestrator {
     const lexicon = await this.lexiconFor(s.directory);
     const candidates = candidatesFor(raw, lexicon, this.registry.aliases(), { limit: this.cfg.lexicon.candidateTerms });
     const lines = ["[VOICE]", `transcript: ${raw}`];
-    lines.push(`agent: ${s.agent || "Colab"}`);
+    lines.push(`agent: ${s.agent || this.cfg.defaultAgent}`);
     lines.push(`language: ${s.lang}${opts.lang ? ` (${opts.lang})` : ""}`);
     lines.push(`status: ${s.status}${s.answer ? " answering" : ""}`);
     if (opts.bargeIn) lines.push(`spoken_over: ${excerpt(opts.spokenOver ?? s.lastSpoken ?? "", 300)}`);
@@ -1562,6 +1612,7 @@ export class Orchestrator {
       const s = this.ensureSession(created.id, created.directory || dir);
       this.applySessionInfo(s, { ...created, ...(agent && !created.agent ? { agent } : {}), ...(model && !created.model ? { model } : {}) });
       s.live = true;
+      s.liveRequested = true;
       this.log.info("session created for a voice turn", { sessionID: created.id, directory: dir });
       this.out.rebind(
         "",
