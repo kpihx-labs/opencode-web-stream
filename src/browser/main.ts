@@ -73,8 +73,6 @@ class CockpitApp {
   private sessionCandidate = "";
   private sessionSwitchTimer?: number;
   private listenEpoch = 0;
-  /** Timestamp of the last composer submission driven by voice on a new session. */
-  private newSessionInjectedAt = 0;
   private destroyed = false;
 
   constructor() {
@@ -192,50 +190,6 @@ class CockpitApp {
 
   private currentUiMeta(): { agent?: string; model?: { providerID: string; modelID: string }; modelLabel?: string } {
     return resolveUiMeta(this.sessionID, this.directory);
-  }
-
-  /**
-   * On the new-session page there is no session id yet. Inject the recognized
-   * words straight into OpenCode Web's composer and submit, so the web app
-   * creates the single real session. The daemon never creates one from voice,
-   * which is what used to leave orphan streamer sessions behind.
-   */
-  /**
-   * Type a daemon-approved voice turn into Rune Web's real composer and press
-   * Send. OpenCode Web then creates the session itself; the daemon never does.
-   * The timestamp guard stops a second STT utterance from re-submitting before
-   * the new session id has arrived from the URL.
-   */
-  private injectIntoComposer(text: string): boolean {
-    if (Date.now() - this.newSessionInjectedAt < 3000) return false;
-    try {
-      const field = document.querySelector<HTMLTextAreaElement | HTMLInputElement>(
-        'textarea[aria-label="Text input"], input[aria-label="Text input"]',
-      );
-      if (!field) {
-        log.warn("composer injection: no input found");
-        return false;
-      }
-      field.removeAttribute("inert");
-      field.style.pointerEvents = "auto";
-      field.focus();
-      if (!document.execCommand("insertText", false, text)) {
-        log.warn("composer injection: insertText refused");
-        return false;
-      }
-      // Rune Web's "Send" DOM button is an aria-only, pointer-events:none
-      // accessibility stub. The real submit is Enter on the hidden textarea
-      // that feeds the WASM composer (proven on the live page).
-      field.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }),
-      );
-      this.newSessionInjectedAt = Date.now();
-      log.info("new-session voice turn typed into composer and submitted", { chars: text.length });
-      return true;
-    } catch (err) {
-      log.warn("composer injection failed", err);
-      return false;
-    }
   }
 
   /** Show which session the cockpit is actually following, so a mismatch is visible. */
@@ -752,9 +706,11 @@ class CockpitApp {
         return;
       }
       case "inject_composer": {
-        // New session: the daemon triaged the turn but must not create a
-        // session. Type the approved words into OpenCode Web and press Send.
-        this.injectIntoComposer(msg.text);
+        // Delivery is done by the daemon through trusted CDP input on the real
+        // browser tab. The page must not simulate typing: `execCommand` writes
+        // into a hidden IME stub and produces untrusted events, which never
+        // reached the WASM composer. Keep this only as a feed signal.
+        log.debug("trusted composer delivery handled by daemon", { chars: msg.text.length });
         return;
       }
       case "lexicon": {

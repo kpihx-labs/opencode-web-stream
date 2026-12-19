@@ -39,7 +39,16 @@ async function harness() {
     streamer: { ...DEFAULTS.streamer, injectDelayMs: 20, blockedRepeatMs: 0 },
     beats: { ...DEFAULTS.beats, windowMs: 60 },
   };
-  const daemon = await startDaemon(cfg, { logger: new Logger({ level: "error" }) });
+  // A recording gateway keeps integration tests off the real browser. It
+  // verifies the decided text reaches the trusted CDP delivery path.
+  const composer = {
+    submissions: [],
+    submit: async (text) => {
+      composer.submissions.push(text);
+      return { ok: true };
+    },
+  };
+  const daemon = await startDaemon(cfg, { logger: new Logger({ level: "error" }), composer });
   await opencode.waitForSubscriber();
   const ws = new WebSocket(`ws://127.0.0.1:${daemon.port}/ws/stream`);
   await new Promise((resolve, reject) => {
@@ -51,6 +60,7 @@ async function harness() {
   return {
     opencode,
     daemon,
+    composer,
     messages,
     send: (m) => ws.send(JSON.stringify(m)),
     of: (type) => messages.filter((m) => m.type === type),
@@ -124,9 +134,8 @@ test("a committed action on a virgin session injects the DECIDED text, not the r
     directory: DIRECTORY,
   });
 
-  const injected = await until(() => h.of("inject_composer")[0], { label: "inject_composer" });
-  assert.equal(injected.text, action, "the decided action is injected, not the raw words");
-  assert.equal(injected.sessionID, "");
+  const injected = await until(() => h.composer.submissions[0], { label: "trusted composer submission" });
+  assert.equal(injected, action, "the decided action is submitted, not the raw words");
   assert.equal(h.of("navigate").length, 0, "the daemon must not create the session");
   assert.equal(h.opencode.prompts.some((p) => p.async), false, "no server route before a session exists");
 });
@@ -138,7 +147,7 @@ test("when the web app creates the session the virtual streamer binding is trans
   h.opencode.replyWith('<inject mode="queue">Ajoute un test.</inject>');
 
   h.send({ type: "transcript", sessionID: "", text: "ajoute un test", bargeIn: false, directory: DIRECTORY });
-  const injected = await until(() => h.of("inject_composer")[0], { label: "inject_composer" });
+  const injected = await until(() => h.composer.submissions[0], { label: "trusted composer submission" });
   const virtual = h.daemon.registry.binding("");
   assert.ok(virtual, "a streamer exists for the virgin turn");
   const streamerCount = () => [...h.opencode.sessions.values()].filter((s) => /streamer/i.test(s.title)).length;
@@ -152,7 +161,7 @@ test("when the web app creates the session the virtual streamer binding is trans
   assert.equal(streamerCount(), 1, "no second streamer session was created");
   await until(() => h.of("navigate")[0], { label: "navigate" });
   assert.equal(h.of("navigate")[0].sessionID, session.id);
-  assert.ok(injected.text.includes("Ajoute un test"));
+  assert.ok(injected.includes("Ajoute un test"));
 });
 
 test("a transcript on a live-off session never creates a streamer", async (t) => {
@@ -219,8 +228,8 @@ test("a refused live re-arms once the directory arrives, then the streamer decid
   h.opencode.replyWith('<inject mode="queue">Lance la vérification.</inject>');
   h.send({ type: "live", sessionID: "", enabled: true, directory: DIRECTORY });
   h.send({ type: "transcript", sessionID: "", text: "lance la vérification", bargeIn: false, directory: DIRECTORY });
-  const injected = await until(() => h.of("inject_composer")[0], { label: "inject_composer after re-arm" });
-  assert.ok(injected.text.includes("vérification"));
+  const injected = await until(() => h.composer.submissions[0], { label: "trusted composer submission after re-arm" });
+  assert.ok(injected.includes("vérification"));
   assert.equal(h.of("navigate").length, 0);
 });
 

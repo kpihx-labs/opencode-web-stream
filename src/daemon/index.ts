@@ -10,6 +10,7 @@ import { Hub } from "./transport/hub.js";
 import { TtsEngine } from "./engines/tts.js";
 import { SttEngine } from "./engines/stt.js";
 import { DecisionEngine } from "./engines/decision.js";
+import { BrowserProxyComposer, type ComposerGateway } from "./transport/composer.js";
 
 /**
  * Daemon entry point. `startDaemon` is also used by the integration tests, so
@@ -27,7 +28,7 @@ export type Daemon = {
   stop: () => Promise<void>;
 };
 
-export async function startDaemon(cfg: Config, opts: { fetch?: typeof fetch; logger?: Logger } = {}): Promise<Daemon> {
+export async function startDaemon(cfg: Config, opts: { fetch?: typeof fetch; logger?: Logger; composer?: ComposerGateway } = {}): Promise<Daemon> {
   const logger = opts.logger ?? new Logger({ level: cfg.logLevel });
   const log = logger.scope("daemon");
   const version = readVersion();
@@ -42,8 +43,9 @@ export async function startDaemon(cfg: Config, opts: { fetch?: typeof fetch; log
   const tts = new TtsEngine(cfg.tts, logger.scope("tts"), opts.fetch);
   const stt = new SttEngine(cfg.stt, logger.scope("stt"), opts.fetch);
   const decision = new DecisionEngine(cfg.decision, logger.scope("decision"), opts.fetch);
+  const composer = opts.composer ?? new BrowserProxyComposer(cfg.browser.proxy, cfg.browser.profile, logger.scope("composer"), 3000, cfg.browser.timeoutMs);
   const hub = new Hub({ cfg, logger, tts, stt, decision, version });
-  const orchestrator = new Orchestrator(cfg, client, registry, hub, logger, decision);
+  const orchestrator = new Orchestrator(cfg, client, registry, hub, logger, decision, composer);
   hub.attach(orchestrator);
   orchestrator.restoreBindings();
 

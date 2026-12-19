@@ -16,6 +16,7 @@ import { isTextPart, isToolPart } from "../../shared/opencode-events.js";
 import { MAX_UTTERANCE_CHARS, type ControlAction, type LiveState, type ServerMessage, type SessionSnapshot, type SpeechKind, type Utterance } from "../../shared/protocol.js";
 import { shortLang, type Config } from "../config.js";
 import type { Logger, ScopedLogger } from "../log.js";
+import type { ComposerGateway } from "../transport/composer.js";
 import { buildLexicon, type Lexicon } from "../lexicon/build.js";
 import { candidatesFor, renderLexiconContext, topPhrases } from "../lexicon/match.js";
 import { OpencodeClient } from "../opencode/client.js";
@@ -45,6 +46,8 @@ export type Outbound = {
   speak(utterance: Utterance): void;
   /** Sessions in the same directory that have a live cockpit, for cross-session notices. */
   liveSessionsIn(directory: string): string[];
+  /** Origin of the web app the cockpit for this session is running in (for trusted CDP input). */
+  originFor?(sessionID: string): string | undefined;
 };
 
 type AnswerStream = {
@@ -136,6 +139,7 @@ export class Orchestrator {
     private readonly out: Outbound,
     logger: Logger,
     private readonly decision?: DecisionEngine,
+    private readonly composer?: ComposerGateway,
   ) {
     this.log = logger.scope("orchestrator");
   }
@@ -1350,12 +1354,14 @@ export class Orchestrator {
             break;
           }
           if (ctx.virgin) {
-            // The decision layer committed to an action and there is no session
-            // id yet: hand the DECIDED text to the browser, which types it into
-            // OpenCode Web's composer and submits it. The web app owns creation.
+            // The decision layer committed to an action and no session id exists
+            // yet. Deliver the DECIDED text through trusted CDP input on the real
+            // web tab so the browser's genuine submit creates the session. No
+            // in-page `execCommand` fallback: it produced untrusted events and a
+            // false success. The web app — not the daemon — owns creation.
             label("inject:composer", 3);
             this.log.info("new-session action committed by streamer", { text: d.text.slice(0, 120) });
-            this.out.toSession("", { type: "inject_composer", sessionID: "", text: d.text });
+            this.submitVirginAction(d.text);
           } else {
             label(`inject:${d.mode}`, 3);
             this.scheduleInject(s, d.text, d.mode);
@@ -1395,6 +1401,24 @@ export class Orchestrator {
         if (ctx.bargeIn) this.out.toSession(s.id, { type: "cancel", sessionID: s.id });
       }
     }
+  }
+
+  /** Deliver a virgin-session committed action through trusted CDP input on the real web tab. */
+  private submitVirginAction(text: string) {
+    const origin = this.out.originFor?.("") ?? "";
+    if (!this.composer) {
+      this.log.warn("trusted composer unavailable: action not delivered", { text: text.slice(0, 80) });
+      this.out.toSession("", { type: "error", message: "composer_unavailable" });
+      return;
+    }
+    void this.composer.submit(text, origin).then((result) => {
+      if (result.ok) {
+        this.log.info("trusted composer submitted new-session action", { chars: text.length });
+      } else {
+        this.log.error("trusted composer submit failed", { reason: result.reason, text: text.slice(0, 80) });
+        this.out.toSession("", { type: "error", message: `composer_${result.reason}` });
+      }
+    });
   }
 
   // ---- speech --------------------------------------------------------------

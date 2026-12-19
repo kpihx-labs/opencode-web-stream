@@ -20,6 +20,8 @@ type Client = {
   ws: WebSocket;
   sessionID?: string;
   directory?: string;
+  /** Origin header of the real web app the cockpit is running in. */
+  origin?: string;
   visible: boolean;
   attachedAt: number;
   alive: boolean;
@@ -52,7 +54,7 @@ export class Hub implements Outbound {
         socket.destroy();
         return;
       }
-      this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnection(ws, url));
+      this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnection(ws, url, req.headers.origin));
     });
   }
 
@@ -128,6 +130,13 @@ export class Hub implements Outbound {
     }
   }
 
+  originFor(sessionID: string): string | undefined {
+    const clients = [...this.clients.values()].filter((c) => c.origin);
+    if (sessionID) return clients.find((c) => c.sessionID === sessionID)?.origin;
+    // Virgin session: the cockpit reports an empty or absent session id.
+    return clients.find((c) => !c.sessionID)?.origin ?? clients[0]?.origin;
+  }
+
   liveSessionsIn(directory: string): string[] {
     const out = new Set<string>();
     for (const c of this.clients.values()) {
@@ -146,8 +155,8 @@ export class Hub implements Outbound {
 
   // ---- websocket ----------------------------------------------------------
 
-  private onConnection(ws: WebSocket, url: URL) {
-    const client: Client = { id: randomUUID(), ws, visible: true, attachedAt: Date.now(), alive: true };
+  private onConnection(ws: WebSocket, url: URL, origin?: string) {
+    const client: Client = { id: randomUUID(), ws, visible: true, attachedAt: Date.now(), alive: true, origin };
     this.clients.set(client.id, client);
     const sessionFromUrl = url.searchParams.get("session") ?? undefined;
     if (sessionFromUrl) client.sessionID = sessionFromUrl;

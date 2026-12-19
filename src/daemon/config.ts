@@ -16,6 +16,12 @@ export type Config = {
   logLevel: "debug" | "info" | "warn" | "error";
   /** Main session agent used when the cockpit cannot report one (config default_agent: build). */
   defaultAgent: string;
+  /** Trusted composer delivery through browser-proxy (CDP Input, isTrusted events). */
+  browser: {
+    proxy: string;
+    profile: string;
+    timeoutMs: number;
+  };
   opencode: {
     url: string;
     username: string;
@@ -121,6 +127,11 @@ export const DEFAULTS: Config = {
   dataDir: join(homedir(), ".local", "share", "opencode-web-stream"),
   logLevel: "debug",
   defaultAgent: "build",
+  browser: {
+    proxy: "browser-proxy",
+    profile: "default",
+    timeoutMs: 20000,
+  },
   opencode: {
     url: "http://127.0.0.1:49374",
     username: "opencode",
