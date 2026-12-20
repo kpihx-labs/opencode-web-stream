@@ -53,6 +53,12 @@ const SLOT_GAP = 8;
 const VOICE_SLOT = 58;
 const STREAM_SLOT = 60;
 const RESERVED = VOICE_SLOT + SLOT_GAP + STREAM_SLOT;
+const PHONE_STREAM_W = 34;
+const PHONE_GAP = 2;
+const PHONE_MIN_AVAIL = 80;
+const PHONE_PILL_H = 34;
+const PHONE_PILL_GAP = 6;
+const PHONE_PILL_STREAM_W = 38;
 
 const SPEAKER_ON_SVG = `<svg data-slot="icon-svg" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 6.2H5.2L8.7 3.2V12.8L5.2 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M11 5.6C11.75 6.3 12.15 7.15 12.15 8C12.15 8.85 11.75 9.7 11 10.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M12.9 3.9C14.1 5.05 14.7 6.45 14.7 8C14.7 9.55 14.1 10.95 12.9 12.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
 const SPEAKER_OFF_SVG = `<svg data-slot="icon-svg" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 6.2H5.2L8.7 3.2V12.8L5.2 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M11.2 5.8L14.4 10.2M14.4 5.8L11.2 10.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
@@ -75,6 +81,7 @@ export class Cockpit {
   private resizeHandler?: () => void;
   private composer?: HTMLElement;
   private mountParent?: HTMLElement;
+  private phoneDockMode: "none" | "touch" | "pill" = "none";
   private injectTimer?: number;
   private collapsed = false;
   /** True while paint() writes, so the observer ignores what those writes queue. */
@@ -114,6 +121,10 @@ export class Cockpit {
     this.observer.observe(document.documentElement, { childList: true, subtree: true });
     this.resizeHandler = () => this.scheduleAttach();
     window.addEventListener("resize", this.resizeHandler);
+    window.visualViewport?.addEventListener("resize", this.resizeHandler);
+    window.visualViewport?.addEventListener("scroll", this.resizeHandler);
+    document.addEventListener("focusin", this.resizeHandler);
+    document.addEventListener("focusout", this.resizeHandler);
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) this.scheduleAttach();
     });
@@ -134,8 +145,14 @@ export class Cockpit {
   private attach() {
     const runeComposer = document.getElementById("composer");
     const composer = runeComposer ?? document.querySelector<HTMLElement>(COMPOSER_SELECTORS);
-    const target = runeComposer ? this.ensureBarDock(runeComposer) : resolveVisibleMount(composer);
+    const mobileRune = Boolean(runeComposer && isPhoneViewport());
+    const target = runeComposer
+      ? mobileRune
+        ? this.ensurePhoneDock(runeComposer)
+        : this.ensureBarDock(runeComposer)
+      : resolveVisibleMount(composer);
     if (!target) return;
+    if (!mobileRune) this.clearPhoneMode();
     this.composer = composer ?? target.actions;
 
     // Re-mount cleanly when V2 switches between desktop composer-actions and mobile bottom bar.
@@ -156,6 +173,10 @@ export class Cockpit {
     if (target.mobile) button.dataset.owsMobile = "1";
     button.className = "ows-button";
     button.innerHTML = `<span class="ows-sr">Mode live</span><span class="ows-waves">${"<i></i>".repeat(4)}</span>`;
+    button.addEventListener("mousedown", (event) => {
+      // Keep the phone touch bar & software keyboard focused when tapping controls.
+      event.preventDefault();
+    });
     button.addEventListener("click", (event) => {
       event.preventDefault();
       this.callbacks.onToggleLive();
@@ -216,21 +237,97 @@ export class Cockpit {
     return { actions: dock, anchor: null, mobile: false };
   }
 
+  private clearPhoneMode() {
+    this.phoneDockMode = "none";
+    document.querySelector('[data-ows="phone-bar"]')?.remove();
+    this.strip?.classList.remove("ows-strip-above-pill");
+  }
+
+  /**
+   * Independent phone slot for Rune Web. When the native touch bar is mounted
+   * and leaves room between `!` and `Send`, dock right inside that blank band;
+   * otherwise float as a compact pill right above the composer's top-right edge
+   * so `Build / OpenCode / Default` are never overlapped and nothing clips.
+   */
+  private ensurePhoneDock(composer: HTMLElement): { actions: HTMLElement; anchor: Element | null; mobile: boolean } {
+    composer.querySelector('[data-ows="bar"]')?.remove();
+    let dock = document.querySelector<HTMLElement>('[data-ows="phone-bar"]');
+    if (!dock) {
+      dock = document.createElement("div");
+      dock.dataset.ows = "phone-bar";
+      dock.dataset.opencodeStream = "dock";
+      document.body.appendChild(dock);
+    }
+    const compRect = composer.getBoundingClientRect();
+    if (compRect.width === 0 || compRect.height === 0 || isRuneOverlayOpen()) {
+      dock.style.display = "none";
+      return { actions: dock, anchor: null, mobile: true };
+    }
+    dock.style.display = "flex";
+    const touchGap = measureRuneTouchGap(compRect);
+    if (touchGap && touchGap.avail >= PHONE_MIN_AVAIL) {
+      this.phoneDockMode = "touch";
+      dock.dataset.owsMode = "touch";
+      const h = Math.min(36, Math.max(30, touchGap.height - 6));
+      dock.style.left = `${Math.round(touchGap.right - PHONE_STREAM_W)}px`;
+      dock.style.right = "auto";
+      dock.style.top = `${Math.round(touchGap.centerY - h / 2)}px`;
+      dock.style.width = `${PHONE_STREAM_W}px`;
+      dock.style.height = `${h}px`;
+      return { actions: dock, anchor: null, mobile: true };
+    }
+    this.phoneDockMode = "pill";
+    dock.dataset.owsMode = "pill";
+    const rightPx = Math.max(8, Math.round(window.innerWidth - compRect.right));
+    dock.style.left = "auto";
+    dock.style.right = `${rightPx}px`;
+    dock.style.top = `${Math.max(8, Math.round(compRect.top - PHONE_PILL_H - PHONE_PILL_GAP))}px`;
+    dock.style.width = `${PHONE_PILL_STREAM_W}px`;
+    dock.style.height = `${PHONE_PILL_H}px`;
+    return { actions: dock, anchor: null, mobile: true };
+  }
+
   private mountStripNear(composer: HTMLElement) {
     this.ensureStrip();
     if (!this.strip) return;
-    // Rune Web's #composer is the real prompt bar. Dock the strip to it so the
-    // feed sits ABOVE the prompt, never on top of it.
+    // Always mount the strip directly on `document.body` so it escapes Rune Web's
+    // `[data-rune-a11y]` (`pointer-events: none; overflow: hidden; z-index: 1`)
+    // stacking context — otherwise Android touch scrolling and taps on chips
+    // (including the collapse arrow) are swallowed or blocked.
+    if (this.strip.parentElement !== document.body) document.body.appendChild(this.strip);
     const isRuneComposer = composer.id === "composer";
     const dock = composer.closest<HTMLElement>('[data-slot="composer-morph"], [data-component="session-composer-dock"]');
     if (dock || isRuneComposer) {
       const host = dock ?? composer;
-      if (getComputedStyle(host).position === "static") host.style.position = "relative";
+      const rect = host.getBoundingClientRect();
       this.strip.classList.add("ows-strip-docked");
-      if (this.strip.parentElement !== host) host.appendChild(this.strip);
+      this.strip.classList.toggle("ows-strip-above-pill", this.phoneDockMode === "pill");
+      if (rect.width > 0 && rect.height > 0) {
+        const gap = this.phoneDockMode === "pill" ? 46 : 8;
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        if (isPhoneViewport()) {
+          this.strip.style.left = "8px";
+          this.strip.style.right = this.collapsed ? "auto" : "8px";
+          this.strip.style.width = this.collapsed ? "max-content" : "auto";
+          this.strip.style.maxWidth = "calc(100vw - 16px)";
+        } else {
+          this.strip.style.left = `${Math.max(8, Math.round(rect.left))}px`;
+          this.strip.style.right = this.collapsed ? "auto" : `${Math.max(8, Math.round(vw - rect.right))}px`;
+          this.strip.style.width = this.collapsed ? "max-content" : "auto";
+          this.strip.style.maxWidth = `${Math.max(240, Math.round(rect.width))}px`;
+        }
+        this.strip.style.bottom = `${Math.max(8, Math.round(vh - rect.top + gap))}px`;
+        this.strip.style.transform = this.state.live ? "translateY(0)" : "translateY(12px)";
+      }
     } else {
-      this.strip.classList.remove("ows-strip-docked");
-      if (this.strip.parentElement !== document.body) document.body.appendChild(this.strip);
+      this.strip.classList.remove("ows-strip-docked", "ows-strip-above-pill");
+      this.strip.style.left = "";
+      this.strip.style.right = "";
+      this.strip.style.width = "";
+      this.strip.style.maxWidth = "";
+      this.strip.style.bottom = "";
+      this.strip.style.transform = "";
     }
   }
 
@@ -248,22 +345,34 @@ export class Cockpit {
           <span class="ows-session-badge" title="Session suivie" hidden></span>
         </div>
         <div class="ows-actions" data-stream-controls>
+          <button type="button" class="ows-chip ows-chip-mute" data-act="mute" title="Couper ou réactiver la narration">son</button>
           <button type="button" class="ows-chip ows-chip-stt" data-act="stt" title="Moteur STT : cliquer pour basculer Hex (local) ↔ Web (online)">stt:hex</button>
           <button type="button" class="ows-chip ows-chip-lang" data-act="lang" title="Langue écoutée : cliquer pour changer">auto</button>
           <button type="button" class="ows-chip" data-act="repeat" title="Répéter la dernière phrase">redire</button>
           <button type="button" class="ows-chip" data-act="digest" title="Lecture complète ou résumée">résumé</button>
           <button type="button" class="ows-chip ows-chip-stop" data-act="stop" title="Couper la voix">stop</button>
           <button type="button" class="ows-chip" data-act="clear" title="Vider l'historique streamer">effacer</button>
-          <button type="button" class="ows-chip ows-chip-expand" data-act="collapse" title="Replier la bande stream">↑</button>
         </div>
+        <button type="button" class="ows-chip ows-chip-expand" data-act="collapse" title="Replier la bande stream">↑</button>
       </div>
       <div class="ows-feed"></div>
       <div class="ows-live-footer">
         <p class="ows-interim" hidden></p>
       </div>`;
+    strip.addEventListener("pointerdown", (event) => {
+      event.stopPropagation();
+    });
+    strip.addEventListener("mousedown", (event) => {
+      event.stopPropagation();
+      if ((event.target as HTMLElement).closest("[data-act]")) {
+        event.preventDefault();
+      }
+    });
     strip.addEventListener("click", (event) => {
+      event.stopPropagation();
       const action = (event.target as HTMLElement).closest<HTMLElement>("[data-act]")?.dataset.act;
       if (action === "stop") this.callbacks.onStop();
+      else if (action === "mute") this.callbacks.onToggleMute();
       else if (action === "repeat") this.callbacks.onRepeat();
       else if (action === "digest") this.callbacks.onToggleDigest();
       else if (action === "lang") this.callbacks.onCycleLang();
@@ -304,6 +413,11 @@ export class Cockpit {
         setAttr(this.button, "title", label);
         setAttr(this.button, "aria-pressed", String(live));
         setAttr(this.button, "aria-label", label);
+      }
+      const muteChip = this.strip?.querySelector<HTMLButtonElement>('[data-act="mute"]');
+      if (muteChip) {
+        muteChip.classList.toggle("is-on", muted);
+        setText(muteChip, muted ? "muet" : "son");
       }
       if (this.muteButton) {
         const title = muted ? "Narration coupée" : "Narration active";
@@ -430,6 +544,7 @@ export class Cockpit {
 
   private toggleCollapsed() {
     this.collapsed = !this.collapsed;
+    if (this.composer) this.mountStripNear(this.composer);
     this.paint();
   }
 
@@ -546,16 +661,65 @@ export class Cockpit {
 
   destroy() {
     this.observer?.disconnect();
-    if (this.resizeHandler) window.removeEventListener("resize", this.resizeHandler);
+    if (this.resizeHandler) {
+      window.removeEventListener("resize", this.resizeHandler);
+      window.visualViewport?.removeEventListener("resize", this.resizeHandler);
+      window.visualViewport?.removeEventListener("scroll", this.resizeHandler);
+      document.removeEventListener("focusin", this.resizeHandler);
+      document.removeEventListener("focusout", this.resizeHandler);
+    }
     this.resizeHandler = undefined;
     this.attachScheduled = false;
     if (this.injectTimer) window.clearInterval(this.injectTimer);
     this.button?.remove();
     this.muteButton?.remove();
+    document.querySelector('[data-ows="phone-bar"]')?.remove();
     this.strip?.remove();
     this.composer?.classList.remove("ows-composer-live");
     document.getElementById(STYLE_ID)?.remove();
   }
+}
+
+function isPhoneViewport(): boolean {
+  return typeof matchMedia === "function" && matchMedia("(pointer: coarse), (max-width: 640px)").matches;
+}
+
+function isRuneOverlayOpen(): boolean {
+  const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"], [role="alertdialog"]');
+  for (const d of dialogs) {
+    const r = d.getBoundingClientRect();
+    if (r.width > 120 && r.height > 120) return true;
+  }
+  return false;
+}
+
+/**
+ * Measure the blank middle band of Rune Web's native phone touch bar
+ * (`+ / @ !  [gap]  Send`). Language-agnostic: uses only geometry inside
+ * `[data-rune-a11y]` below the composer rect.
+ */
+function measureRuneTouchGap(compRect: DOMRect): { left: number; right: number; avail: number; centerY: number; height: number } | null {
+  const vh = window.innerHeight;
+  const vw = window.innerWidth;
+  const a11yButtons = [...document.querySelectorAll<HTMLElement>('[data-rune-a11y] button, [data-rune-a11y] [role="button"]')];
+  const barBtns: DOMRect[] = [];
+  for (const el of a11yButtons) {
+    const r = el.getBoundingClientRect();
+    if (r.width >= 32 && r.height >= 36 && r.top >= compRect.bottom - 2 && r.bottom <= vh + 2) {
+      barBtns.push(r);
+    }
+  }
+  if (barBtns.length === 0) return null;
+  const mid = vw * 0.6;
+  const leftBtns = barBtns.filter((r) => r.left + r.width / 2 < mid);
+  const rightBtns = barBtns.filter((r) => r.left + r.width / 2 >= mid);
+  if (rightBtns.length === 0) return null;
+  const left = leftBtns.length ? Math.max(...leftBtns.map((r) => r.right)) + PHONE_GAP : 8;
+  const right = Math.min(...rightBtns.map((r) => r.left)) - PHONE_GAP;
+  const top = Math.min(...barBtns.map((r) => r.top));
+  const bottom = Math.max(...barBtns.map((r) => r.bottom));
+  const height = Math.max(36, bottom - top);
+  return { left, right, avail: right - left, centerY: (top + bottom) / 2, height };
 }
 
 function isVisibleElement(el: Element | null | undefined): el is HTMLElement {
@@ -646,6 +810,32 @@ function injectStyle() {
       display: flex; align-items: center; gap: 4px;
       pointer-events: auto; z-index: 5; color: #a1a1aa;
     }
+    [data-ows="phone-bar"] {
+      position: fixed; z-index: 20;
+      display: flex; align-items: center; justify-content: center;
+      pointer-events: auto; color: var(--v2-text-text-muted, #a1a1aa);
+      box-sizing: border-box;
+    }
+    [data-ows="phone-bar"] .ows-mute { display: none; }
+    [data-ows="phone-bar"] .ows-button[data-ows-mobile="1"] {
+      width: 34px; height: 36px; padding: 4px; border-radius: 8px;
+    }
+    [data-ows="phone-bar"][data-ows-mode="pill"] {
+      background: var(--v2-background-bg-layer-01, rgba(24, 24, 27, 0.92));
+      border: 1px solid var(--v2-border-border-muted, rgba(128, 128, 128, 0.24));
+      border-radius: 10px;
+      box-shadow: var(--v2-elevation-raised, 0 4px 12px rgba(0, 0, 0, 0.24));
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      padding: 2px;
+    }
+    [data-ows="phone-bar"][data-ows-mode="pill"] .ows-button[data-ows-mobile="1"] {
+      width: 32px; height: 28px; padding: 4px; border-radius: 7px;
+    }
+    .ows-chip-mute { order: 0; }
+    .ows-strip.ows-strip-docked.ows-strip-above-pill {
+      bottom: calc(100% + 46px);
+    }
     .ows-button:hover, .ows-mute:hover { opacity: 1; color: var(--v2-text-text-base, currentColor); background: rgba(128, 128, 128, .14); }
     .ows-button:focus-visible, .ows-mute:focus-visible { outline: 2px solid #0ea5b7; outline-offset: 1px; opacity: 1; }
     .ows-mute.is-muted { opacity: .9; color: #f59e0b; background: rgba(245,158,11,.12); border-color: rgba(245,158,11,.35); }
@@ -695,8 +885,8 @@ function injectStyle() {
       font: 400 12.5px/1.4 var(--font-family-text, ui-sans-serif, system-ui, sans-serif);
     }
     .ows-strip.ows-strip-docked {
-      position: absolute; left: 0; right: 0; bottom: calc(100% + 8px);
-      width: auto; max-width: none; transform: translateY(8px); z-index: 42;
+      position: fixed; left: 0; right: 0; bottom: 100px;
+      width: auto; max-width: none; transform: translateY(8px); z-index: 2147483000;
     }
     .ows-strip.is-visible { transform: translateX(-50%) translateY(0); opacity: 1; pointer-events: auto; }
     .ows-strip.ows-strip-docked.is-visible { transform: translateY(0); }
@@ -714,7 +904,7 @@ function injectStyle() {
     .ows-status-label { font-size: 11px; font-weight: 500; color: var(--v2-text-text-muted, inherit); white-space: nowrap; }
     .ows-session-badge { font-size: 10px; font-family: ui-monospace, monospace; padding: 1px 5px; border-radius: 8px; background: var(--v2-surface-raised, rgba(127,127,127,.15)); color: var(--v2-text-text-muted, inherit); white-space: nowrap; }
     .ows-session-badge[hidden] { display: none; }
-    .ows-feed { max-height: 120px; overflow-y: auto; overscroll-behavior: contain; padding: 4px 8px; display: grid; gap: 3px;
+    .ows-feed { max-height: 120px; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; -webkit-overflow-scrolling: touch; padding: 4px 8px; display: grid; gap: 3px;
       scrollbar-width: thin; }
     .ows-feed[hidden] { display: none; }
     .ows-entry { display: flex; align-items: baseline; gap: 6px; font-size: 11.5px; line-height: 1.35; }
@@ -738,7 +928,8 @@ function injectStyle() {
     .ows-inject-text { font-weight: 500; min-width: 0; }
     .ows-chip-cancel { margin-left: auto; }
 
-    .ows-actions { display: flex; flex-wrap: nowrap; gap: 6px; align-items: center; justify-content: flex-end; min-width: 0; }
+    .ows-actions { display: flex; flex: 1 1 auto; flex-wrap: nowrap; gap: 6px; align-items: center; justify-content: flex-end; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+    .ows-actions::-webkit-scrollbar { display: none; }
     .ows-actions > * { flex: 0 0 auto; }
     .ows-chip-stt { order: 1; }
     .ows-chip-lang { order: 2; }
@@ -746,7 +937,7 @@ function injectStyle() {
     [data-act="digest"] { order: 4; }
     [data-act="stop"] { order: 5; }
     [data-act="clear"] { order: 6; }
-    .ows-chip-expand { order: 7; }
+    .ows-chip-expand { flex: 0 0 auto; }
     .ows-chip { font: inherit; font-size: 11px; padding: 2px 7px; border-radius: 7px; cursor: pointer;
       background: var(--v2-background-bg-layer-02, transparent); color: var(--v2-text-text-muted, inherit);
       border: 1px solid var(--v2-border-border-muted, rgba(128,128,128,.22));
@@ -762,8 +953,10 @@ function injectStyle() {
       .ows-strip.ows-strip-docked { left: 8px; right: 8px; bottom: calc(100% + 6px); }
       .ows-strip.is-visible { transform: translateY(0); }
       .ows-header { flex-wrap: nowrap; gap: 6px; padding: 6px 8px; }
-      .ows-actions { width: 100%; justify-content: flex-end; overflow-x: auto; scrollbar-width: none; }
-      .ows-strip.is-collapsed { left: 8px; right: auto; width: max-content; }
+      .ows-chip { touch-action: manipulation; }
+      .ows-chip-expand { min-width: 32px; min-height: 30px; display: inline-flex; align-items: center; justify-content: center; }
+      .ows-actions { flex: 1 1 auto; min-width: 0; justify-content: flex-start; overflow-x: auto; touch-action: pan-x; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+      .ows-strip.is-collapsed { left: 8px; right: 8px; width: auto; max-width: none; }
       .ows-feed { max-height: 72px; }
     }
     @media (prefers-reduced-motion: reduce) {

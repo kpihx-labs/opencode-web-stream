@@ -48,6 +48,8 @@ export type Outbound = {
   liveSessionsIn(directory: string): string[];
   /** Origin of the web app the cockpit for this session is running in (for trusted CDP input). */
   originFor?(sessionID: string): string | undefined;
+  /** True when the active cockpit for this session is a remote mobile browser (Android/iOS). */
+  isMobileFor?(sessionID: string): boolean;
 };
 
 type AnswerStream = {
@@ -1403,8 +1405,13 @@ export class Orchestrator {
     }
   }
 
-  /** Deliver a virgin-session committed action through trusted CDP input on the real web tab. */
+  /** Deliver a virgin-session committed action: in-page paste+Send on mobile (no zombies, no PC CDP), trusted CDP on desktop. */
   private submitVirginAction(text: string) {
+    if (this.out.isMobileFor?.("")) {
+      this.log.info("mobile new-session action: delegating in-page inject_composer to phone", { chars: text.length });
+      this.out.toSession("", { type: "inject_composer", sessionID: "", text });
+      return;
+    }
     const origin = this.out.originFor?.("") ?? "";
     if (!this.composer) {
       this.log.warn("trusted composer unavailable: action not delivered", { text: text.slice(0, 80) });

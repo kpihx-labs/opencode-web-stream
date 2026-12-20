@@ -91,6 +91,16 @@ export class VoicePlayer {
       }
     }
     if (this.context.state === "suspended") await this.context.resume().catch(() => undefined);
+    // Play a 1-sample silent buffer inside the user gesture to unlock WebAudio on Android/iOS.
+    try {
+      const silent = this.context.createBuffer(1, 1, this.context.sampleRate || 22050);
+      const src = this.context.createBufferSource();
+      src.buffer = silent;
+      src.connect(this.context.destination);
+      src.start(0);
+    } catch {
+      // not fatal
+    }
     // A near-silent utterance satisfies the browser's gesture requirement.
     if ("speechSynthesis" in window) {
       try {
@@ -275,9 +285,21 @@ export class VoicePlayer {
       source.connect(this.gain!);
       const startedAt = context.currentTime;
       let settled = false;
+      let handoffTimer: number | undefined;
       const finish = (completed: boolean, pause = false) => {
         if (settled) return;
         settled = true;
+        if (handoffTimer !== undefined) {
+          window.clearTimeout(handoffTimer);
+          handoffTimer = undefined;
+        }
+        try {
+          source.onended = null;
+          source.stop();
+          source.disconnect();
+        } catch {
+          // already stopped
+        }
         const playedSec = Math.max(0, context.currentTime - startedAt) * this.rate;
         const totalOffsetSec = baseOffsetSec + playedSec;
         if (pause && !completed) {
@@ -326,7 +348,10 @@ export class VoicePlayer {
           } catch {
             // playbackRate already at its ceiling
           }
-          window.setTimeout(() => finish(true), maxMs + 20);
+          handoffTimer = window.setTimeout(() => {
+            handoffTimer = undefined;
+            finish(true);
+          }, maxMs + 20);
         },
       };
       try {
@@ -356,9 +381,14 @@ export class VoicePlayer {
     let cancelled = false;
     await new Promise<void>((resolve) => {
       let settled = false;
+      let handoffTimer: number | undefined;
       const finish = (completed: boolean) => {
         if (settled) return;
         settled = true;
+        if (handoffTimer !== undefined) {
+          window.clearTimeout(handoffTimer);
+          handoffTimer = undefined;
+        }
         this.current = undefined;
         const fraction = chunks.length ? spokenChunks / chunks.length : 1;
         this.finishItem(item, completed, fraction);
@@ -379,8 +409,17 @@ export class VoicePlayer {
         handoff: (maxMs) => {
           if (settled) return;
           // The browser voice cannot change speed mid-utterance; bound its tail
-          // so the next voice starts within the fixed window without a cut.
-          window.setTimeout(() => finish(true), maxMs + 20);
+          // and cancel it so the next voice never overlaps.
+          handoffTimer = window.setTimeout(() => {
+            handoffTimer = undefined;
+            cancelled = true;
+            try {
+              speechSynthesis.cancel();
+            } catch {
+              // ignore
+            }
+            finish(true);
+          }, maxMs + 20);
         },
       };
       const speakNext = (index: number) => {

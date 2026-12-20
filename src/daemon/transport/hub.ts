@@ -22,6 +22,8 @@ type Client = {
   directory?: string;
   /** Origin header of the real web app the cockpit is running in. */
   origin?: string;
+  /** True when the cockpit is a remote mobile browser (Android/iOS). */
+  isMobile?: boolean;
   visible: boolean;
   attachedAt: number;
   alive: boolean;
@@ -54,7 +56,9 @@ export class Hub implements Outbound {
         socket.destroy();
         return;
       }
-      this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnection(ws, url, req.headers.origin));
+      this.wss.handleUpgrade(req, socket, head, (ws) =>
+        this.onConnection(ws, url, req.headers.origin, req.headers["user-agent"]),
+      );
     });
   }
 
@@ -137,6 +141,13 @@ export class Hub implements Outbound {
     return clients.find((c) => !c.sessionID)?.origin ?? clients[0]?.origin;
   }
 
+  isMobileFor(sessionID: string): boolean {
+    const candidates = [...this.clients.values()]
+      .filter((c) => (sessionID ? c.sessionID === sessionID : !c.sessionID) && c.ws.readyState === WebSocket.OPEN)
+      .sort((a, b) => Number(b.visible) - Number(a.visible) || b.attachedAt - a.attachedAt);
+    return Boolean(candidates[0]?.isMobile);
+  }
+
   liveSessionsIn(directory: string): string[] {
     const out = new Set<string>();
     for (const c of this.clients.values()) {
@@ -155,8 +166,9 @@ export class Hub implements Outbound {
 
   // ---- websocket ----------------------------------------------------------
 
-  private onConnection(ws: WebSocket, url: URL, origin?: string) {
-    const client: Client = { id: randomUUID(), ws, visible: true, attachedAt: Date.now(), alive: true, origin };
+  private onConnection(ws: WebSocket, url: URL, origin?: string, userAgent?: string) {
+    const isMobile = typeof userAgent === "string" && /android|iphone|ipad|mobile/i.test(userAgent);
+    const client: Client = { id: randomUUID(), ws, visible: true, attachedAt: Date.now(), alive: true, origin, isMobile };
     this.clients.set(client.id, client);
     const sessionFromUrl = url.searchParams.get("session") ?? undefined;
     if (sessionFromUrl) client.sessionID = sessionFromUrl;

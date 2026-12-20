@@ -99,7 +99,7 @@ function extractSource(name) {
 test("a root-url new session resolves its directory from the rendered draft, not from storage", () => {
   // This is the exact situation that broke: bare root URL, no ?draftId=, and
   // tabs.recent pointing at another session. Only the DOM knows the workspace.
-  const deps = ["directoryFromLocation", "directoryFromDraft", "directoryFromV2Tabs", "directoryFromDom"]
+  const deps = ["directoryFromLocation", "directoryFromDraft", "directoryFromRuneTabs", "directoryFromV2Tabs", "directoryFromDom"]
     .map(extractSource)
     .join("\n");
   const resolve = extract("resolveWorkspaceDirectory", deps);

@@ -452,6 +452,11 @@ class CockpitApp {
 
   private async startListening(epoch = this.listenEpoch) {
     const statusPromise = this.refreshStatus();
+    if (this.mic) {
+      const prev = this.mic;
+      this.mic = undefined;
+      await prev.stop().catch(() => undefined);
+    }
     const reference = await this.player.unlock();
     this.mic = new Microphone(
       { referenceStream: reference },
@@ -657,6 +662,57 @@ class CockpitApp {
     return undefined;
   }
 
+  private async injectIntoRuneComposer(text: string): Promise<boolean> {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    try {
+      const a11yButtons = () => [...document.querySelectorAll<HTMLButtonElement>('[data-rune-a11y] button')];
+      let ta = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Text input"]');
+      if (!ta || document.activeElement !== ta) {
+        const promptBtn = a11yButtons().find((b) => (b.getAttribute("aria-label") || b.textContent || "").trim() === "Prompt");
+        if (promptBtn) promptBtn.click();
+        else document.getElementById("composer")?.click();
+        await sleep(80);
+        ta = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Text input"]');
+      }
+      if (!ta) {
+        log.warn("in-page inject: Rune textarea not found");
+        return false;
+      }
+      ta.focus();
+      await sleep(60);
+      ta.dispatchEvent(new KeyboardEvent("keydown", { key: "a", code: "KeyA", ctrlKey: true, bubbles: true, cancelable: true }));
+      const dt = new DataTransfer();
+      dt.setData("text/plain", text);
+      const pasteEv = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+      const accepted = !ta.dispatchEvent(pasteEv);
+      // Let Rune commit the pasted text into its WASM composer state and arm Send.
+      await sleep(220);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        for (let i = 0; i < 15; i++) {
+          const sendBtn = a11yButtons().find((b) => (b.getAttribute("aria-label") || b.textContent || "").trim() === "Send");
+          if (sendBtn && !sendBtn.disabled) {
+            sendBtn.click();
+            await sleep(450);
+            if (location.href.includes("session=") || !ta.value.trim()) {
+              log.info("in-page inject submitted via Send button", { chars: text.length, accepted, attempt });
+              return true;
+            }
+            break;
+          }
+          await sleep(60);
+        }
+        await sleep(180);
+      }
+      ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+      ta.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+      log.info("in-page inject submitted via Enter fallback", { chars: text.length, accepted });
+      return true;
+    } catch (err) {
+      log.error("in-page inject failed", err);
+      return false;
+    }
+  }
+
   private onServerMessage(msg: ServerMessage) {
     // A ghost streamer speaking for a session we are not following must never
     // reach the player. `navigate` is the one legitimate cross-session message:
@@ -706,11 +762,12 @@ class CockpitApp {
         return;
       }
       case "inject_composer": {
-        // Delivery is done by the daemon through trusted CDP input on the real
-        // browser tab. The page must not simulate typing: `execCommand` writes
-        // into a hidden IME stub and produces untrusted events, which never
-        // reached the WASM composer. Keep this only as a feed signal.
-        log.debug("trusted composer delivery handled by daemon", { chars: msg.text.length });
+        // On remote mobile browsers (and anywhere CDP isn't attached), drive Rune's
+        // real hidden IME textarea via `ClipboardEvent('paste')` + clicking the
+        // native `[data-rune-a11y] button` "Send" so the phone's own web app creates
+        // the session with zero daemon-side orphan/zombie sessions.
+        log.info("in-page composer inject requested", { chars: msg.text.length });
+        void this.injectIntoRuneComposer(msg.text);
         return;
       }
       case "lexicon": {
@@ -875,7 +932,69 @@ export function directoryFromDom(): string {
 }
 
 function resolveWorkspaceDirectory(sessionID: string): string {
-  return directoryFromLocation() || directoryFromDraft() || directoryFromV2Tabs(sessionID) || directoryFromDom();
+  return (
+    directoryFromLocation() ||
+    directoryFromDraft() ||
+    directoryFromRuneTabs(sessionID) ||
+    directoryFromV2Tabs(sessionID) ||
+    directoryFromDom()
+  );
+}
+
+/**
+ * OpenCode Web V2.6+ (Rune) keys each browser window's tab store by the window id
+ * held in `sessionStorage` (`opencode.tab_window_id.*`). On the new-session screen,
+ * the active draft's real `directory` lives in that window's `dat:tabs` entry
+ * referenced by `dat:tabs.recent` (`draft:<draftID>`).
+ */
+export function directoryFromRuneTabs(sessionID = sessionIdFromLocation()): string {
+  try {
+    if (typeof sessionStorage === "undefined" || typeof localStorage === "undefined") return "";
+    let winId = "";
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith("opencode.tab_window_id.")) {
+        winId = sessionStorage.getItem(k) ?? "";
+        if (winId) break;
+      }
+    }
+    if (!winId) return "";
+    const prefix = `opencode.window.${winId}.dat:`;
+    const rawInfo = localStorage.getItem(`${prefix}tabs.info`);
+    const info: Record<string, { directory?: unknown }> = rawInfo
+      ? (JSON.parse(rawInfo) as Record<string, { directory?: unknown }>)
+      : {};
+    if (sessionID) {
+      const suffix = `/session/${encodeURIComponent(sessionID)}`;
+      for (const [key, entry] of Object.entries(info)) {
+        if (key.endsWith(suffix) && typeof entry?.directory === "string" && entry.directory.startsWith("/")) {
+          return entry.directory;
+        }
+      }
+    }
+    const rawRecent = localStorage.getItem(`${prefix}tabs.recent`);
+    const rawTabs = localStorage.getItem(`${prefix}tabs`);
+    if (rawRecent) {
+      const recent = JSON.parse(rawRecent) as { key?: unknown };
+      if (typeof recent?.key === "string") {
+        if (recent.key.startsWith("draft:") && rawTabs) {
+          const draftID = recent.key.slice("draft:".length);
+          const tabs = JSON.parse(rawTabs) as Array<{ type?: unknown; draftID?: unknown; directory?: unknown }>;
+          const hit = Array.isArray(tabs)
+            ? tabs.find((t) => t?.type === "draft" && t.draftID === draftID && typeof t.directory === "string" && t.directory.startsWith("/"))
+            : undefined;
+          if (hit && typeof hit.directory === "string") return hit.directory;
+        }
+        const entry = info[recent.key];
+        if (!sessionID && typeof entry?.directory === "string" && entry.directory.startsWith("/")) {
+          return entry.directory;
+        }
+      }
+    }
+    return "";
+  } catch {
+    return "";
+  }
 }
 
 /**
