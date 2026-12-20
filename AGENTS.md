@@ -462,20 +462,30 @@ curl -s -X POST localhost:8000/v1/models/speaches-ai/Kokoro-82M-v1.0-ONNX
 Defaults in `config.ts` already point at `127.0.0.1:8000` with
 `Systran/faster-whisper-large-v3`, Whisper language detection on, the French
 Kokoro voice `ff_siwis` and the English one `af_heart`. Override per machine in
-`~/.config/opencode-web-stream/config.json`:
+`~/.config/opencode-web-stream/config.jsonc` (JSONC accepted; this is the file
+loaded by `configPath`, falling back to `config.json`):
 
-```json
+```jsonc
 {
-  "opencode": { "url": "http://127.0.0.1:40977" },
+  "opencode": { "url": "http://127.0.0.1:49374" },
   "speech": { "languages": ["fr", "en"], "default": "fr" },
-  "stt": { "url": "http://127.0.0.1:8000/v1/audio/transcriptions", "model": "Systran/faster-whisper-large-v3", "language": "auto" },
-  "tts": { "url": "http://127.0.0.1:8000/v1/audio/speech", "model": "speaches-ai/Kokoro-82M-v1.0-ONNX", "voices": { "fr": "ff_siwis", "en": "af_heart" }, "voice": "ff_siwis", "speed": 1.05 },
-  "streamer": { "model": "opencode-go/muse-spark-1.3-contributor" }
+  "stt": {
+    "mode": "hex",
+    "model": "orukeet",
+    "language": "auto",
+    // Local OpenAI-compatible proxy exposed by the daemon itself, so "url"
+    // mode works on a bare machine without an external speech service.
+    "url": "http://127.0.0.1:8765/v1/audio/transcriptions"
+  },
+  "tts": { "mode": "auto", "voices": { "fr": "fr-FR-DeniseNeural", "en": "en-US-JennyNeural" } },
+  "streamer": { "models": [] } // empty inherits the active session model
 }
 ```
 
 The config file is read at startup, so `systemctl --user restart
-opencode-web-stream` after editing it.
+opencode-web-stream` after editing it. The cockpit can cycle the STT mode
+(`hex → browser → url → auto`); the chosen mode is persisted in
+`registry.json` under global prefs and restored on daemon restart.
 
 **Verify** that the daemon found both engines:
 

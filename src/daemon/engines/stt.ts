@@ -63,8 +63,9 @@ export class SttEngine {
   describe() {
     const eff = this.effectiveEngine();
     return {
-      engine: this.isReady ? eff : ("browser" as const),
+      engine: eff,
       ready: this.isReady,
+      available: this.enabled,
       mode: this.mode,
       model: this.cfg.model,
     };

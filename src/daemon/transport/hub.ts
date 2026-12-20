@@ -5,7 +5,7 @@ import { PROTOCOL_VERSION, type ClientMessage, type DaemonStatus, type ServerMes
 import type { Config } from "../config.js";
 import type { Logger, ScopedLogger } from "../log.js";
 import type { Orchestrator, Outbound } from "../core/orchestrator.js";
-import type { SttEngine } from "../engines/stt.js";
+import { SttEngine } from "../engines/stt.js";
 import type { TtsEngine } from "../engines/tts.js";
 import type { DecisionEngine } from "../engines/decision.js";
 
@@ -36,6 +36,8 @@ export type HubDeps = {
   stt: SttEngine;
   decision?: DecisionEngine;
   version: string;
+  /** Persists the global STT mode so it survives a daemon restart. */
+  onSttMode?: (mode: "auto" | "hex" | "browser" | "url") => void;
 };
 
 export class Hub implements Outbound {
@@ -43,11 +45,15 @@ export class Hub implements Outbound {
   private readonly wss: WebSocketServer;
   private readonly clients = new Map<string, Client>();
   private readonly log: ScopedLogger;
+  private readonly hexStt: SttEngine;
   private orchestrator!: Orchestrator;
   private heartbeat?: NodeJS.Timeout;
 
   constructor(private readonly deps: HubDeps) {
     this.log = deps.logger.scope("hub");
+    // Dedicated Hex-backed engine: the OpenAI-compatible endpoint below never
+    // recurses through the configurable engine when that one is in `url` mode.
+    this.hexStt = new SttEngine({ ...deps.cfg.stt, mode: "hex" }, deps.logger.scope("stt-http"));
     this.server = createServer((req, res) => void this.handleHttp(req, res));
     this.wss = new WebSocketServer({ noServer: true });
     this.server.on("upgrade", (req, socket, head) => {
@@ -286,6 +292,7 @@ export class Hub implements Outbound {
           return;
         case "stt_mode":
           this.deps.stt.setMode(msg.mode);
+          this.deps.onSttMode?.(msg.mode);
           await this.deps.stt.check(true);
           this.broadcastStatus();
           return;
@@ -397,6 +404,51 @@ export class Hub implements Outbound {
           }
           res.writeHead(200, headers);
           res.end(out.bytes);
+        } catch (e) {
+          json(res, 502, { error: e instanceof Error ? e.message : String(e) });
+        }
+        return;
+      }
+      // OpenAI-compatible transcription proxy backed by local Hex. Pointing
+      // `stt.url` at this route makes the `url` mode genuinely operational on a
+      // bare machine — no external STT service required.
+      if (req.method === "POST" && path === "/v1/audio/transcriptions") {
+        const contentType = String(req.headers["content-type"] ?? "audio/wav");
+        const boundary = /boundary=(.+)/.exec(contentType)?.[1]?.replace(/^"|"$/g, "");
+        const raw = await readBody(req, 25 * 1024 * 1024);
+        let audio = raw;
+        let mime = contentType.split(";")[0] || "audio/wav";
+        if (boundary) {
+          const marker = Buffer.from(`--${boundary}`);
+          const headSep = Buffer.from("\r\n\r\n");
+          let from = raw.indexOf(marker);
+          while (from >= 0) {
+            const start = from + marker.length;
+            const next = raw.indexOf(marker, start);
+            const end = next >= 0 ? next : raw.length;
+            const part = raw.subarray(start, end);
+            const headEnd = part.indexOf(headSep);
+            if (headEnd >= 0) {
+              const head = part.subarray(0, headEnd + headSep.length);
+              const body = part.subarray(head.length);
+              if (/name="file"/i.test(head.toString("latin1"))) {
+                const declared = /Content-Type:\s*([^\r\n]+)/i.exec(head.toString("latin1"))?.[1];
+                if (declared) mime = declared.trim();
+                audio = body.subarray(0, Math.max(0, body.length - 2));
+                break;
+              }
+            }
+            from = next;
+          }
+        }
+        if (audio.length < 250) {
+          json(res, 400, { error: "audio too short" });
+          return;
+        }
+        try {
+          const language = url.searchParams.get("language") || undefined;
+          const result = await this.hexStt.transcribe(audio, { mime, language });
+          json(res, 200, { text: result.text, language: result.language ?? language ?? "fr" });
         } catch (e) {
           json(res, 502, { error: e instanceof Error ? e.message : String(e) });
         }

@@ -1903,7 +1903,13 @@ export class Orchestrator {
     if (!sessionID) return;
     const s = this.sessions.get(sessionID);
     if (!s) return;
-    if (prefs.digest !== undefined) s.prefs.digest = prefs.digest;
+    if (prefs.digest !== undefined) {
+      s.prefs.digest = prefs.digest;
+      // Make the summary toggle take effect on the answer already in flight,
+      // not only on the next one, and echo it to the other cockpits.
+      if (s.answer) s.answer.suppressed = prefs.digest;
+      this.out.toSession(s.id, { type: "control", sessionID: s.id, action: prefs.digest ? "digest" : "full" });
+    }
     if (prefs.muted !== undefined) s.prefs.muted = prefs.muted;
     if (prefs.lang !== undefined) this.setLanguage(s, prefs.lang);
     this.registry.setPrefs(sessionID, { digest: prefs.digest, muted: prefs.muted });

@@ -17,7 +17,7 @@ export type StreamerBinding = {
   lastSeedAt: number;
 };
 
-export type SessionPrefs = { digest?: boolean; muted?: boolean; lang?: string };
+export type SessionPrefs = { digest?: boolean; muted?: boolean; lang?: string; sttMode?: "auto" | "hex" | "browser" | "url" };
 
 export type Alias = { heard: string; canonical: string; count: number; updatedAt: number };
 

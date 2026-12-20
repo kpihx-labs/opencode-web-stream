@@ -33,12 +33,51 @@ const V2_VOICE_LANG_KEY = "kpihx-voice-lang";
 const VOICE_PLUGIN_SELECT = "select.opencode-web-voice-plugin-lang-select";
 const LIVE_KEY = "opencodeWebStream.live";
 const MUTE_KEY = "opencodeWebStream.muted";
+const MIC_KEY = "opencodeWebStream.mic";
 /** A barge-in with no words behind it: resume rather than sit in silence. */
 const FALSE_BARGE_IN_MS = 2200;
 
 type Global = typeof globalThis & {
-  [STATE_KEY]?: { destroy: () => void; logs: () => unknown[]; version: string; directory: () => string };
+  [STATE_KEY]?: {
+    destroy: () => void;
+    logs: () => unknown[];
+    version: string;
+    directory: () => string;
+    /** Read-only cockpit state, for honest browser-side verification. */
+    state: () => Record<string, unknown>;
+  };
 };
+
+type SttMode = "auto" | "hex" | "browser" | "url";
+const STT_MODES: SttMode[] = ["hex", "browser", "url", "auto"];
+
+/** Pure echo filter: drop browser-STT finals that are the agent's own speech. */
+export function isAgentEcho(
+  text: string,
+  recentSpoken: Array<{ text: string; at: number }>,
+  speaking: boolean,
+  lastSpokeAt: number,
+  now = Date.now(),
+): boolean {
+  const normalize = (s: string) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  const heard = normalize(text);
+  if (!heard) return false;
+  for (const spoken of recentSpoken) {
+    if (now - spoken.at > 12000) continue;
+    const said = normalize(spoken.text);
+    if (!said) continue;
+    if (heard === said || said.includes(heard) || heard.includes(said)) return true;
+  }
+  if (speaking || now - lastSpokeAt < 2500) {
+    const words = heard.split(" ").filter((w) => w.length > 2);
+    for (const spoken of recentSpoken) {
+      if (now - spoken.at > 12000) continue;
+      const said = new Set(normalize(spoken.text).split(" ").filter((w) => w.length > 2));
+      if (words.length && words.filter((w) => said.has(w)).length / words.length >= 0.6) return true;
+    }
+  }
+  return false;
+}
 
 class CockpitApp {
   private readonly link: DaemonLink;
@@ -51,10 +90,13 @@ class CockpitApp {
   private directory = "";
   private live = false;
   private muted = readFlag(MUTE_KEY, false);
+  private micEnabled = readFlag(MIC_KEY, true);
   private digest = true;
   private serverEars = false;
   private serverVoice = false;
   private sttEngine: "browser" | "server" | "hex" = "hex";
+  private sttMode: SttMode = "hex";
+  private sttAvailable = true;
   private unlocked = false;
   private speakingUtterance?: string;
   private recentSpoken: Array<{ text: string; at: number }> = [];
@@ -84,9 +126,7 @@ class CockpitApp {
         this.player.cancel();
         this.link.send({ type: "control", sessionID: this.sessionID, action: "stop" });
       },
-      onRepeat: () => {
-        if (!this.player.repeat()) this.link.send({ type: "control", sessionID: this.sessionID, action: "repeat" });
-      },
+      onToggleMic: () => this.toggleMic(),
       onToggleDigest: () => {
         this.digest = !this.digest;
         this.link.send({ type: "prefs", sessionID: this.sessionID, digest: this.digest });
@@ -145,7 +185,7 @@ class CockpitApp {
     this.sessionCandidate = this.sessionID;
     this.ui.mount();
     this.updateSessionBadge();
-    this.ui.update({ muted: this.muted, digest: this.digest, state: "idle", lang: this.lang });
+    this.ui.update({ muted: this.muted, micEnabled: this.micEnabled, digest: this.digest, state: "idle", lang: this.lang, sttMode: this.sttMode, sttAvailable: this.sttAvailable });
     this.refreshDirState();
     this.link.open();
     void this.refreshStatus();
@@ -195,7 +235,7 @@ class CockpitApp {
   /** Show which session the cockpit is actually following, so a mismatch is visible. */
   private updateSessionBadge() {
     // Live armed on the new-session page: the daemon is waiting for a session.
-    const label = this.sessionID ? this.sessionID.replace(/^ses_/, "").slice(0, 8) : this.live ? "armé…" : "";
+    const label = this.sessionID ? this.sessionID.replace(/^ses_/, "").slice(0, 8) : this.live ? "armed…" : "";
     this.ui.update({ sessionLabel: label });
   }
 
@@ -329,21 +369,34 @@ class CockpitApp {
     }
   }
 
-  private applySttStatus(stt: { engine?: "browser" | "server" | "hex"; ready: boolean }) {
+  private applySttStatus(stt: { engine?: "browser" | "server" | "hex"; ready: boolean; mode?: SttMode; available?: boolean }) {
     const prevEars = this.serverEars;
     this.serverEars = stt.ready;
     this.sttEngine = stt.engine ?? (stt.ready ? "hex" : "browser");
+    this.sttMode = stt.mode ?? this.sttMode;
+    this.sttAvailable = stt.available ?? stt.ready;
+    this.ui.update({ serverEars: this.serverEars, sttEngine: this.sttEngine, sttMode: this.sttMode, sttAvailable: this.sttAvailable });
     if (!this.live || prevEars === this.serverEars) return;
-    log.info(this.serverEars ? "switched to local server STT" : "switched to browser STT", { engine: this.sttEngine });
+    log.info(this.serverEars ? "switched to local server STT" : "switched to browser STT", { engine: this.sttEngine, mode: this.sttMode });
     if (!this.recognizer && BrowserRecognizer.supported) {
       void this.startBrowserRecognition();
     }
   }
 
   private toggleSttMode() {
-    const next = this.serverEars ? "browser" : "hex";
-    log.info("toggling STT mode", { from: this.sttEngine, to: next });
+    const index = STT_MODES.indexOf(this.sttMode);
+    const next = STT_MODES[(index + 1) % STT_MODES.length] ?? "hex";
+    log.info("toggling STT mode", { from: this.sttMode, to: next });
+    this.sttMode = next;
+    this.ui.update({ sttMode: next });
     this.link.send({ type: "stt_mode", mode: next });
+  }
+
+  private toggleMic() {
+    this.micEnabled = !this.micEnabled;
+    writeFlag(MIC_KEY, this.micEnabled);
+    this.ui.update({ micEnabled: this.micEnabled });
+    log.info("stream microphone toggled", { enabled: this.micEnabled });
   }
 
   private async unlockAudio() {
@@ -562,6 +615,8 @@ class CockpitApp {
     // With the browser recognizer running, audio segmentation is only used for
     // barge-in timing; the transcript comes from the recognizer itself.
     // An epoch mismatch means live was toggled while STT was in flight: drop it.
+    // A disabled mic means the user may speak but nothing is recorded or sent.
+    if (!this.micEnabled) return;
     if (epoch !== this.listenEpoch || !this.live || !this.serverEars) return;
     const context = this.consumeBargeIn();
     const bargeIn = context.bargeIn || meta.startedDuringPlayback || this.player.isPaused;
@@ -606,10 +661,21 @@ class CockpitApp {
     }
   }
 
+  /** True when browser recognition heard the agent's own voice, not the user. */
+  private isAgentEcho(text: string): boolean {
+    return isAgentEcho(text, this.recentSpoken, this.player.isPlaying, this.lastSpokeAt, Date.now());
+  }
+
   private startBrowserRecognitionSync() {
     if (this.recognizer) return;
     this.recognizer = new BrowserRecognizer({
       onFinal: (text) => {
+        if (!this.micEnabled) return;
+        if (this.isAgentEcho(text)) {
+          log.debug("dropped agent echo from browser STT", { text: text.slice(0, 80) });
+          this.ui.showInterim("");
+          return;
+        }
         if (this.serverEars) {
           this.ui.showInterim(text);
           return;
@@ -617,7 +683,8 @@ class CockpitApp {
         void this.submitTranscript(text, this.consumeBargeIn());
       },
       onInterim: (text) => {
-        this.ui.showInterim(text);
+        if (!this.micEnabled) return;
+        this.ui.showInterim(this.isAgentEcho(text) ? "" : text);
       },
       onError: (error) => log.debug("recognizer", error),
     });
@@ -728,7 +795,8 @@ class CockpitApp {
         this.serverVoice = msg.status.tts.ready;
         this.applySttStatus(msg.status.stt);
         if (msg.status.speech?.languages?.length) this.languages = msg.status.speech.languages;
-        this.ui.update({ connected: msg.status.opencode.connected, serverVoice: this.serverVoice, serverEars: this.serverEars, sttEngine: this.sttEngine });
+        this.applySttStatus(msg.status.stt);
+      this.ui.update({ connected: msg.status.opencode.connected, serverVoice: this.serverVoice, serverEars: this.serverEars, sttEngine: this.sttEngine, sttMode: this.sttMode, sttAvailable: this.sttAvailable });
         return;
       }
       case "state": {
@@ -758,7 +826,7 @@ class CockpitApp {
         return;
       }
       case "inject_done": {
-        this.ui.hideInject(msg.ok ? undefined : msg.error === "cancelled" ? "annulé" : `échec: ${msg.error ?? ""}`);
+        this.ui.hideInject(msg.ok ? undefined : msg.error === "cancelled" ? "cancelled" : `failed: ${msg.error ?? ""}`);
         return;
       }
       case "inject_composer": {
@@ -871,6 +939,24 @@ class CockpitApp {
         location.assign(targetUrl);
       }
     }, 900);
+  }
+
+  /** Read-only cockpit state, used by the browser verification hook. */
+  debugState(): Record<string, unknown> {
+    return {
+      sessionID: this.sessionID,
+      live: this.live,
+      muted: this.muted,
+      micEnabled: this.micEnabled,
+      digest: this.digest,
+      lang: this.lang,
+      serverEars: this.serverEars,
+      sttEngine: this.sttEngine,
+      sttMode: this.sttMode,
+      sttAvailable: this.sttAvailable,
+      micPresent: Boolean(this.mic),
+      recognizerPresent: Boolean(this.recognizer),
+    };
   }
 
   destroy() {
@@ -1267,5 +1353,6 @@ scope[STATE_KEY] = {
   // Live debug hook: read the workspace exactly as the plugin resolves it, so a
   // browser check can validate the new-session flow before the user speaks.
   directory: () => resolveWorkspaceDirectory(sessionIdFromLocation()),
+  state: () => app.debugState(),
 };
 void app.start();

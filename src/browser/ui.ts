@@ -13,9 +13,9 @@ import type { LiveState } from "../shared/protocol.js";
 export type UiCallbacks = {
   onToggleLive: () => void;
   onToggleMute: () => void;
+  onToggleMic: () => void;
   onCancelInject: (injectId: string) => void;
   onStop: () => void;
-  onRepeat: () => void;
   onToggleDigest: () => void;
   onCycleLang: () => void;
   onToggleSttMode: () => void;
@@ -30,6 +30,12 @@ export type UiState = {
   serverVoice: boolean;
   serverEars: boolean;
   sttEngine: "browser" | "server" | "hex";
+  /** Configured STT mode, distinct from engine availability. */
+  sttMode: "auto" | "hex" | "browser" | "url";
+  /** Whether the configured local/server engine is actually available. */
+  sttAvailable: boolean;
+  /** Mic capture enabled: when false nothing is recorded or transcribed. */
+  micEnabled: boolean;
   /** "fr-FR", "en-US" or "auto": what the recognizer is asked to hear. */
   lang: string;
   /** True when live cannot start server-side: new session, no known directory. */
@@ -62,10 +68,11 @@ const PHONE_PILL_STREAM_W = 38;
 
 const SPEAKER_ON_SVG = `<svg data-slot="icon-svg" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 6.2H5.2L8.7 3.2V12.8L5.2 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M11 5.6C11.75 6.3 12.15 7.15 12.15 8C12.15 8.85 11.75 9.7 11 10.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M12.9 3.9C14.1 5.05 14.7 6.45 14.7 8C14.7 9.55 14.1 10.95 12.9 12.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
 const SPEAKER_OFF_SVG = `<svg data-slot="icon-svg" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 6.2H5.2L8.7 3.2V12.8L5.2 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M11.2 5.8L14.4 10.2M14.4 5.8L11.2 10.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+const MIC_ON_SVG = `<svg data-slot="icon-svg" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="6" y="1.75" width="4" height="8.5" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M3.75 7.5a4.25 4.25 0 0 0 8.5 0M8 11.75V14M5.5 14h5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+const MIC_OFF_SVG = `<svg data-slot="icon-svg" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="6" y="1.75" width="4" height="8.5" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M3.75 7.5a4.25 4.25 0 0 0 8.5 0M8 11.75V14M5.5 14h5M2 2l12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
 
 export class Cockpit {
   private button?: HTMLButtonElement;
-  private muteButton?: HTMLButtonElement;
   private strip?: HTMLElement;
   private feed?: HTMLElement;
   private statusLabel?: HTMLElement;
@@ -96,6 +103,9 @@ export class Cockpit {
     serverVoice: false,
     serverEars: false,
     sttEngine: "hex",
+    sttMode: "hex",
+    sttAvailable: true,
+    micEnabled: true,
     lang: "auto",
     noDir: false,
   };
@@ -162,7 +172,6 @@ export class Cockpit {
       return;
     }
     this.button?.remove();
-    this.muteButton?.remove();
 
     const button = document.createElement("button");
     button.type = "button";
@@ -172,7 +181,7 @@ export class Cockpit {
     button.setAttribute("data-variant", "ghost-muted");
     if (target.mobile) button.dataset.owsMobile = "1";
     button.className = "ows-button";
-    button.innerHTML = `<span class="ows-sr">Mode live</span><span class="ows-waves">${"<i></i>".repeat(4)}</span>`;
+    button.innerHTML = `<span class="ows-sr">Live mode</span><span class="ows-waves">${"<i></i>".repeat(4)}</span>`;
     button.addEventListener("mousedown", (event) => {
       // Keep the phone touch bar & software keyboard focused when tapping controls.
       event.preventDefault();
@@ -182,31 +191,15 @@ export class Cockpit {
       this.callbacks.onToggleLive();
     });
 
-    const mute = document.createElement("button");
-    mute.type = "button";
-    mute.dataset.opencodeStream = "mute";
-    mute.setAttribute("data-component", "icon-button-v2");
-    mute.setAttribute("data-size", "normal");
-    mute.setAttribute("data-variant", "ghost-muted");
-    if (target.mobile) mute.dataset.owsMobile = "1";
-    mute.className = "ows-mute";
-    mute.innerHTML = SPEAKER_ON_SVG;
-    mute.addEventListener("click", (event) => {
-      event.preventDefault();
-      this.callbacks.onToggleMute();
-    });
-
     const anchor = target.anchor;
     if (anchor) {
       target.actions.insertBefore(button, anchor);
-      target.actions.insertBefore(mute, anchor);
     } else {
-      target.actions.append(button, mute);
+      target.actions.append(button);
     }
     this.mountParent = target.actions;
     this.mountStripNear(this.composer);
     this.button = button;
-    this.muteButton = mute;
     this.paint();
   }
 
@@ -342,18 +335,18 @@ export class Cockpit {
           <div class="ows-meter"><span class="ows-meter-fill"></span></div>
           <span class="ows-status-dot"></span>
           <span class="ows-status-label">Live</span>
-          <span class="ows-session-badge" title="Session suivie" hidden></span>
+          <span class="ows-session-badge" title="Followed session" hidden></span>
         </div>
         <div class="ows-actions" data-stream-controls>
-          <button type="button" class="ows-chip ows-chip-mute" data-act="mute" title="Couper ou réactiver la narration">son</button>
-          <button type="button" class="ows-chip ows-chip-stt" data-act="stt" title="Moteur STT : cliquer pour basculer Hex (local) ↔ Web (online)">stt:hex</button>
-          <button type="button" class="ows-chip ows-chip-lang" data-act="lang" title="Langue écoutée : cliquer pour changer">auto</button>
-          <button type="button" class="ows-chip" data-act="repeat" title="Répéter la dernière phrase">redire</button>
-          <button type="button" class="ows-chip" data-act="digest" title="Lecture complète ou résumée">résumé</button>
-          <button type="button" class="ows-chip ows-chip-stop" data-act="stop" title="Couper la voix">stop</button>
-          <button type="button" class="ows-chip" data-act="clear" title="Vider l'historique streamer">effacer</button>
+          <button type="button" class="ows-chip ows-chip-mute" data-act="mute" title="Mute or unmute narration">${SPEAKER_ON_SVG}</button>
+          <button type="button" class="ows-chip ows-chip-mic" data-act="mic" title="Enable or disable the stream microphone">${MIC_ON_SVG}</button>
+          <button type="button" class="ows-chip ows-chip-stt" data-act="stt" title="Speech-to-text engine">stt:hex</button>
+          <button type="button" class="ows-chip ows-chip-lang" data-act="lang" title="Listening language">auto</button>
+          <button type="button" class="ows-chip" data-act="digest" title="Toggle summary or full answer">summary</button>
+          <button type="button" class="ows-chip ows-chip-stop" data-act="stop" title="Stop the voice">stop</button>
+          <button type="button" class="ows-chip" data-act="clear" title="Clear streamer history">clear</button>
         </div>
-        <button type="button" class="ows-chip ows-chip-expand" data-act="collapse" title="Replier la bande stream">↑</button>
+        <button type="button" class="ows-chip ows-chip-expand" data-act="collapse" title="Collapse the stream strip">↑</button>
       </div>
       <div class="ows-feed"></div>
       <div class="ows-live-footer">
@@ -373,7 +366,7 @@ export class Cockpit {
       const action = (event.target as HTMLElement).closest<HTMLElement>("[data-act]")?.dataset.act;
       if (action === "stop") this.callbacks.onStop();
       else if (action === "mute") this.callbacks.onToggleMute();
-      else if (action === "repeat") this.callbacks.onRepeat();
+      else if (action === "mic") this.callbacks.onToggleMic();
       else if (action === "digest") this.callbacks.onToggleDigest();
       else if (action === "lang") this.callbacks.onCycleLang();
       else if (action === "stt") this.callbacks.onToggleSttMode();
@@ -417,20 +410,24 @@ export class Cockpit {
       const muteChip = this.strip?.querySelector<HTMLButtonElement>('[data-act="mute"]');
       if (muteChip) {
         muteChip.classList.toggle("is-on", muted);
-        setText(muteChip, muted ? "muet" : "son");
+        setAttr(muteChip, "aria-pressed", String(muted));
+        const icon = muted ? "off" : "on";
+        if (muteChip.dataset.icon !== icon) {
+          muteChip.dataset.icon = icon;
+          muteChip.innerHTML = muted ? SPEAKER_OFF_SVG : SPEAKER_ON_SVG;
+          setAttr(muteChip, "title", muted ? "Unmute narration" : "Mute narration");
+        }
       }
-      if (this.muteButton) {
-        const title = muted ? "Narration coupée" : "Narration active";
-        this.muteButton.classList.toggle("is-muted", muted);
-        this.muteButton.classList.toggle("is-idle", !live);
-        setAttr(this.muteButton, "title", title);
-        setAttr(this.muteButton, "aria-label", title);
-        setAttr(this.muteButton, "aria-pressed", String(muted));
-        setAttr(this.muteButton, "aria-disabled", String(!live));
-        const nextHtml = muted ? SPEAKER_OFF_SVG : SPEAKER_ON_SVG;
-        if (this.muteButton.dataset.icon !== (muted ? "off" : "on")) {
-          this.muteButton.dataset.icon = muted ? "off" : "on";
-          this.muteButton.innerHTML = nextHtml;
+      const micChip = this.strip?.querySelector<HTMLButtonElement>('[data-act="mic"]');
+      if (micChip) {
+        const enabled = this.state.micEnabled;
+        micChip.classList.toggle("is-on", enabled);
+        setAttr(micChip, "aria-pressed", String(enabled));
+        const icon = enabled ? "on" : "off";
+        if (micChip.dataset.icon !== icon) {
+          micChip.dataset.icon = icon;
+          micChip.innerHTML = enabled ? MIC_ON_SVG : MIC_OFF_SVG;
+          setAttr(micChip, "title", enabled ? "Disable stream microphone" : "Enable stream microphone");
         }
       }
       this.composer?.classList.toggle("ows-composer-live", live);
@@ -440,15 +437,15 @@ export class Cockpit {
       if (this.strip) setAttr(this.strip, "data-state", live ? state : "off");
       if (this.statusLabel) {
         const labels: Record<LiveState, string> = {
-          idle: "repos",
-          listening: "à l'écoute",
-          thinking: "réflexion",
-          speaking: "je parle",
-          interrupted: "interrompu",
-          waiting_user: "attente réponse",
-          away: "veille",
+          idle: "idle",
+          listening: "listening",
+          thinking: "thinking",
+          speaking: "speaking",
+          interrupted: "interrupted",
+          waiting_user: "awaiting reply",
+          away: "away",
         };
-        setText(this.statusLabel, live ? labels[state] : "éteint");
+        setText(this.statusLabel, live ? labels[state] : "off");
       }
       if (this.sessionBadge) {
         const label = this.state.sessionLabel ?? "";
@@ -457,22 +454,24 @@ export class Cockpit {
       }
       const sttChip = this.strip?.querySelector<HTMLElement>('[data-act="stt"]');
       if (sttChip) {
-        const label = this.state.sttEngine === "hex" ? "stt:hex" : this.state.sttEngine === "server" ? "stt:srv" : "stt:web";
-        setText(sttChip, label);
-        sttChip.classList.toggle("is-on", this.state.serverEars);
+        const mode = this.state.sttMode;
+        const engine = this.state.sttEngine;
+        const label = mode === "auto" ? `stt:auto` : mode === "url" ? "stt:url" : mode === "browser" ? "stt:web" : `stt:${engine === "server" ? "srv" : "hex"}`;
+        setText(sttChip, this.state.sttAvailable ? label : `${label}!`);
+        sttChip.classList.toggle("is-on", this.state.sttAvailable && mode !== "browser");
         setAttr(
           sttChip,
           "title",
-          this.state.serverEars
-            ? `STT local (${this.state.sttEngine}) — cliquer pour passer sur Edge Web Speech (online)`
-            : "STT navigateur (online) — cliquer pour passer sur Hex local (Orukeet)",
+          this.state.sttAvailable
+            ? `STT mode: ${mode} (engine ${engine}) — click to cycle`
+            : `STT mode: ${mode} unavailable — click to cycle`,
         );
       }
       const collapseChip = this.strip?.querySelector<HTMLElement>('[data-act="collapse"]');
       if (collapseChip) {
         setText(collapseChip, this.collapsed ? "↓" : "↑");
         collapseChip.classList.toggle("is-on", !this.collapsed);
-        setAttr(collapseChip, "title", this.collapsed ? "Déplier la bande stream" : "Replier la bande stream");
+        setAttr(collapseChip, "title", this.collapsed ? "Expand the stream strip" : "Collapse the stream strip");
       }
       const digestChip = this.strip?.querySelector<HTMLElement>('[data-act="digest"]');
       digestChip?.classList.toggle("is-on", digest);
@@ -480,7 +479,7 @@ export class Cockpit {
       if (langChip) {
         const lang = this.state.lang;
         setText(langChip, lang === "auto" ? "auto" : lang.split(/[-_]/)[0]);
-        setAttr(langChip, "title", lang === "auto" ? "Langue écoutée : automatique (cliquer pour fixer)" : `Langue écoutée : ${lang} (cliquer pour changer)`);
+        setAttr(langChip, "title", lang === "auto" ? "Listening language: automatic (click to fix)" : `Listening language: ${lang} (click to change)`);
         langChip.classList.toggle("is-on", lang !== "auto");
       }
     } finally {
@@ -493,10 +492,10 @@ export class Cockpit {
   }
 
   private describe(): string {
-    if (!this.state.connected) return "Live : offline";
-    if (!this.state.live && this.state.noDir) return "Live : no directory";
+    if (!this.state.connected) return "Live: offline";
+    if (!this.state.live && this.state.noDir) return "Live: no directory";
     if (!this.state.live) return "Live";
-    return `Live : ${this.state.state} (${this.state.sttEngine})`;
+    return `Live: ${this.state.state} (${this.state.sttEngine})`;
   }
 
   setLevel(level: number) {
@@ -552,8 +551,8 @@ export class Cockpit {
     if (this.interimLine) this.interimLine.hidden = true;
     const changed = corrected && corrected.toLowerCase() !== raw.toLowerCase();
     const body = changed
-      ? `<span class="ows-tag">entendu</span> <span class="ows-raw">${escapeHtml(raw)}</span> <span class="ows-arrow">→</span> ${escapeHtml(corrected)} <span class="ows-decision">${escapeHtml(decision)}</span>`
-      : `<span class="ows-tag">entendu</span> ${escapeHtml(raw)} <span class="ows-decision">${escapeHtml(decision)}</span>`;
+      ? `<span class="ows-tag">heard</span> <span class="ows-raw">${escapeHtml(raw)}</span> <span class="ows-arrow">→</span> ${escapeHtml(corrected)} <span class="ows-decision">${escapeHtml(decision)}</span>`
+      : `<span class="ows-tag">heard</span> ${escapeHtml(raw)} <span class="ows-decision">${escapeHtml(decision)}</span>`;
     this.pendingHeards = this.pendingHeards.filter((p) => p.row.isConnected);
     if (decision !== "…") {
       const idx = this.pendingHeards.findIndex((p) => p.raw === raw);
@@ -599,7 +598,7 @@ export class Cockpit {
         this.announcedSayIds.delete(this.announcedSayIds.values().next().value as string);
       }
     }
-    this.appendEntry("say", `<span class="ows-tag ows-tag-say">je dis</span> ${escapeHtml(text)}`);
+    this.appendEntry("say", `<span class="ows-tag ows-tag-say">saying</span> ${escapeHtml(text)}`);
   }
 
   /** Show an injection as ONE ordinary feed row, with cancel + countdown inline. */
@@ -607,8 +606,8 @@ export class Cockpit {
     if (this.injectTimer) window.clearInterval(this.injectTimer);
     this.injectTimer = undefined;
     this.injectText = text;
-    const label = mode === "interrupt" ? "j'interromps et j'envoie" : "j'envoie";
-    const html = `<span class="ows-tag ows-tag-inject">${label}</span> <span class="ows-inject-text">${escapeHtml(text)}</span><button type="button" class="ows-chip ows-chip-cancel">annuler <span class="ows-count"></span></button>`;
+    const label = mode === "interrupt" ? "interrupting and sending" : "sending";
+    const html = `<span class="ows-tag ows-tag-inject">${label}</span> <span class="ows-inject-text">${escapeHtml(text)}</span><button type="button" class="ows-chip ows-chip-cancel">cancel <span class="ows-count"></span></button>`;
     const body = this.injectRow?.isConnected ? this.injectRow.querySelector<HTMLElement>(".ows-entry-body") : undefined;
     if (body) {
       this.painting = true;
@@ -641,7 +640,7 @@ export class Cockpit {
   hideInject(note?: string) {
     if (this.injectTimer) window.clearInterval(this.injectTimer);
     this.injectTimer = undefined;
-    const label = "envoyé ✓";
+    const label = "sent ✓";
     const body = this.injectRow?.isConnected ? this.injectRow.querySelector<HTMLElement>(".ows-entry-body") : undefined;
     if (body) {
       this.painting = true;
@@ -672,7 +671,6 @@ export class Cockpit {
     this.attachScheduled = false;
     if (this.injectTimer) window.clearInterval(this.injectTimer);
     this.button?.remove();
-    this.muteButton?.remove();
     document.querySelector('[data-ows="phone-bar"]')?.remove();
     this.strip?.remove();
     this.composer?.classList.remove("ows-composer-live");
@@ -931,12 +929,13 @@ function injectStyle() {
     .ows-actions { display: flex; flex: 1 1 auto; flex-wrap: nowrap; gap: 6px; align-items: center; justify-content: flex-end; min-width: 0; overflow-x: auto; scrollbar-width: none; }
     .ows-actions::-webkit-scrollbar { display: none; }
     .ows-actions > * { flex: 0 0 auto; }
-    .ows-chip-stt { order: 1; }
-    .ows-chip-lang { order: 2; }
-    [data-act="repeat"] { order: 3; }
-    [data-act="digest"] { order: 4; }
-    [data-act="stop"] { order: 5; }
-    [data-act="clear"] { order: 6; }
+    .ows-chip-mute, .ows-chip-mic { display: inline-flex; align-items: center; justify-content: center; padding: 2px 5px; }
+    .ows-chip-mute svg, .ows-chip-mic svg { width: 14px; height: 14px; }
+    .ows-chip-stt { order: 3; }
+    .ows-chip-lang { order: 4; }
+    [data-act="digest"] { order: 5; }
+    [data-act="stop"] { order: 6; }
+    [data-act="clear"] { order: 7; }
     .ows-chip-expand { flex: 0 0 auto; }
     .ows-chip { font: inherit; font-size: 11px; padding: 2px 7px; border-radius: 7px; cursor: pointer;
       background: var(--v2-background-bg-layer-02, transparent); color: var(--v2-text-text-muted, inherit);

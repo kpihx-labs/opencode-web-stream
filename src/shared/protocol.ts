@@ -87,7 +87,7 @@ export type DaemonStatus = {
   protocol: number;
   opencode: { connected: boolean; url: string; lastError?: string };
   tts: { engine: "server" | "browser"; ready: boolean; voice?: string };
-  stt: { engine: "browser" | "server" | "hex"; ready: boolean; mode?: "auto" | "hex" | "browser" | "url"; model?: string };
+  stt: { engine: "browser" | "server" | "hex"; ready: boolean; available: boolean; mode: "auto" | "hex" | "browser" | "url"; model?: string };
   decision?: { enabled: boolean; ready: boolean; model: string; url: string };
   /** Languages the daemon is configured for; the cockpit offers these plus "auto". */
   speech: { languages: string[]; default: string };
