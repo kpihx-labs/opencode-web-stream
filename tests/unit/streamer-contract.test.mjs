@@ -27,5 +27,7 @@ for (const [label, path] of [
     assert.match(text, /real, current block\*\* of the agent that needs it/i);
     assert.match(text, /following `<say>` must only state the factual outcome/i);
     assert.match(text, /never let an implied or merely spoken authorization stand in for the real action/i);
+    assert.match(text, /Silence on routine grants \(MANDATORY\)/i);
+    assert.match(text, /emit \*\*only\*\* that tag — \*\*no `<say>`/i);
   });
 }

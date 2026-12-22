@@ -636,6 +636,11 @@ export class Cockpit {
     this.injectTimer = window.setInterval(tick, 100);
   }
 
+  /** Surface a daemon failure as one ordinary feed row so it is never silent. */
+  showError(message: string) {
+    this.appendEntry("note", `<span class="ows-tag ows-tag-error">error</span> ${escapeHtml(message)}`);
+  }
+
   /** Replace the pending feed row with its final state — never a footer box. */
   hideInject(note?: string) {
     if (this.injectTimer) window.clearInterval(this.injectTimer);
@@ -919,6 +924,7 @@ function injectStyle() {
       background: var(--v2-background-bg-layer-02, rgba(128,128,128,.14)); color: var(--v2-text-text-muted, inherit); }
     .ows-tag-say { background: rgba(124,58,237,.16); color: #a78bfa; }
     .ows-tag-inject { background: rgba(14,165,183,.16); color: #22d3ee; }
+    .ows-tag-error { background: rgba(239,68,68,.16); color: #fca5a5; }
     .ows-raw { color: var(--v2-text-text-muted, inherit); opacity: .7; text-decoration: line-through dotted; }
     .ows-arrow { color: var(--v2-text-text-muted, inherit); opacity: .65; margin: 0 3px; }
     .ows-decision { color: var(--v2-text-text-muted, inherit); opacity: .72; font-size: 11px; margin-left: 6px; font-family: var(--font-family-mono, ui-monospace, monospace); }

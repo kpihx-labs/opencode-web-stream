@@ -46,7 +46,11 @@ export async function startDaemon(cfg: Config, opts: { fetch?: typeof fetch; log
   const savedSttMode = registry.prefs("").sttMode;
   if (savedSttMode) stt.setMode(savedSttMode);
   const decision = new DecisionEngine(cfg.decision, logger.scope("decision"), opts.fetch);
-  const composer = opts.composer ?? new BrowserProxyComposer(cfg.browser.proxy, cfg.browser.profile, logger.scope("composer"), 3000, cfg.browser.timeoutMs);
+  const composer =
+    opts.composer ??
+    (cfg.browser.cdp
+      ? new BrowserProxyComposer(cfg.browser.proxy, cfg.browser.profile, logger.scope("composer"), 3000, cfg.browser.timeoutMs)
+      : undefined);
   const hub = new Hub({
     cfg,
     logger,

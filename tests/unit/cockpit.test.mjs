@@ -268,3 +268,9 @@ test("resolveUiMeta reads OpenCode Web V2 workspace:model-selection and DOM comp
     delete globalThis.document;
   }
 });
+
+test("daemon errors are shown in the cockpit feed rather than only logged", () => {
+  assert.match(bundle, /showError\(message\)/);
+  assert.match(bundle, /ows-tag-error/);
+  assert.match(bundle, /this\.ui\.showError\(msg\.message\)/);
+});

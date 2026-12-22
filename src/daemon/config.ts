@@ -16,8 +16,10 @@ export type Config = {
   logLevel: "debug" | "info" | "warn" | "error";
   /** Main session agent used when the cockpit cannot report one (config default_agent: build). */
   defaultAgent: string;
-  /** Trusted composer delivery through browser-proxy (CDP Input, isTrusted events). */
+  /** Optional trusted composer delivery through browser-proxy (CDP Input, isTrusted events). */
   browser: {
+    /** Off by default: in-page inject_composer works on desktop, mobile, local and remote browsers. */
+    cdp: boolean;
     proxy: string;
     profile: string;
     timeoutMs: number;
@@ -128,6 +130,7 @@ export const DEFAULTS: Config = {
   logLevel: "debug",
   defaultAgent: "build",
   browser: {
+    cdp: false,
     proxy: "browser-proxy",
     profile: "default",
     timeoutMs: 20000,
@@ -286,6 +289,7 @@ function applyEnv(cfg: Config, env: NodeJS.ProcessEnv) {
   if (env.OPENCODE_DEFAULT_AGENT) cfg.defaultAgent = env.OPENCODE_DEFAULT_AGENT;
   if (env.OPENCODE_URL) cfg.opencode.url = env.OPENCODE_URL;
   else if (env.OPENCODE_WEB_PORT) cfg.opencode.url = `http://127.0.0.1:${env.OPENCODE_WEB_PORT}`;
+  if (env.OPENCODE_WEB_STREAM_CDP_COMPOSER) cfg.browser.cdp = env.OPENCODE_WEB_STREAM_CDP_COMPOSER === "1" || env.OPENCODE_WEB_STREAM_CDP_COMPOSER.toLowerCase() === "true";
   if (env.OPENCODE_SERVER_PASSWORD) cfg.opencode.password = env.OPENCODE_SERVER_PASSWORD;
   if (env.OPENCODE_SERVER_USERNAME) cfg.opencode.username = env.OPENCODE_SERVER_USERNAME;
   if (env.OPENCODE_WEB_STREAM_MODEL) cfg.streamer.model = env.OPENCODE_WEB_STREAM_MODEL;

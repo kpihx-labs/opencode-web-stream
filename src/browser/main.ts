@@ -865,6 +865,7 @@ class CockpitApp {
           return;
         }
         log.warn("daemon error", msg.message);
+        if (msg.message) this.ui.showError(msg.message);
         return;
       }
       default:

@@ -22,7 +22,7 @@ import { sessionUrl } from "../../dist/daemon/core/orchestrator.js";
 
 const DIRECTORY = "/home/user/project";
 
-async function harness() {
+async function harness(opts = {}) {
   const opencode = new FakeOpencode();
   const url = await opencode.listen();
   const dataDir = mkdtempSync(join(tmpdir(), "ows-new-"));
@@ -39,16 +39,9 @@ async function harness() {
     streamer: { ...DEFAULTS.streamer, injectDelayMs: 20, blockedRepeatMs: 0 },
     beats: { ...DEFAULTS.beats, windowMs: 60 },
   };
-  // A recording gateway keeps integration tests off the real browser. It
-  // verifies the decided text reaches the trusted CDP delivery path.
-  const composer = {
-    submissions: [],
-    submit: async (text) => {
-      composer.submissions.push(text);
-      return { ok: true };
-    },
-  };
-  const daemon = await startDaemon(cfg, { logger: new Logger({ level: "error" }), composer });
+  // In-page inject_composer is now the default on every browser, so no CDP
+  // gateway (and no browser-proxy binary) is needed for new-session actions.
+  const daemon = await startDaemon(cfg, { logger: new Logger({ level: "error" }), composer: opts.composer });
   await opencode.waitForSubscriber();
   const ws = new WebSocket(`ws://127.0.0.1:${daemon.port}/ws/stream`);
   await new Promise((resolve, reject) => {
@@ -60,7 +53,6 @@ async function harness() {
   return {
     opencode,
     daemon,
-    composer,
     messages,
     send: (m) => ws.send(JSON.stringify(m)),
     of: (type) => messages.filter((m) => m.type === type),
@@ -134,7 +126,7 @@ test("a committed action on a virgin session injects the DECIDED text, not the r
     directory: DIRECTORY,
   });
 
-  const injected = await until(() => h.composer.submissions[0], { label: "trusted composer submission" });
+  const injected = await until(() => h.of("inject_composer")[0]?.text, { label: "in-page composer submission" });
   assert.equal(injected, action, "the decided action is submitted, not the raw words");
   assert.equal(h.of("navigate").length, 0, "the daemon must not create the session");
   assert.equal(h.opencode.prompts.some((p) => p.async), false, "no server route before a session exists");
@@ -147,7 +139,7 @@ test("when the web app creates the session the virtual streamer binding is trans
   h.opencode.replyWith('<inject mode="queue">Ajoute un test.</inject>');
 
   h.send({ type: "transcript", sessionID: "", text: "ajoute un test", bargeIn: false, directory: DIRECTORY });
-  const injected = await until(() => h.composer.submissions[0], { label: "trusted composer submission" });
+  const injected = await until(() => h.of("inject_composer")[0]?.text, { label: "in-page composer submission" });
   const virtual = h.daemon.registry.binding("");
   assert.ok(virtual, "a streamer exists for the virgin turn");
   const streamerCount = () => [...h.opencode.sessions.values()].filter((s) => /streamer/i.test(s.title)).length;
@@ -228,7 +220,7 @@ test("a refused live re-arms once the directory arrives, then the streamer decid
   h.opencode.replyWith('<inject mode="queue">Lance la vérification.</inject>');
   h.send({ type: "live", sessionID: "", enabled: true, directory: DIRECTORY });
   h.send({ type: "transcript", sessionID: "", text: "lance la vérification", bargeIn: false, directory: DIRECTORY });
-  const injected = await until(() => h.composer.submissions[0], { label: "trusted composer submission after re-arm" });
+  const injected = await until(() => h.of("inject_composer")[0]?.text, { label: "in-page composer submission after re-arm" });
   assert.ok(injected.includes("vérification"));
   assert.equal(h.of("navigate").length, 0);
 });
@@ -248,4 +240,25 @@ test("once a real session exists, a committed action follows the server route on
   const injections = h.opencode.prompts.filter((p) => p.async && p.sessionID === session.id);
   assert.equal(injections.length, 1, "exactly one injection, no duplicate");
   assert.ok(injections[0].body.parts.some((p) => p.text.includes("Réponds à la question")));
+});
+
+test("an optional CDP composer failure falls back to in-page inject_composer, never silent ENOENT", async (t) => {
+  const composer = {
+    submissions: [],
+    submit: async (text) => {
+      composer.submissions.push(text);
+      return { ok: false, reason: "spawn browser-proxy ENOENT" };
+    },
+  };
+  const h = await harness({ composer });
+  t.after(() => h.cleanup());
+  await arm(h);
+  const action = "Consulte le projet fluid et résume-le.";
+  h.opencode.replyWith(`<inject mode="queue">${action}</inject>`);
+
+  h.send({ type: "transcript", sessionID: "", text: "regarde le projet fluid", bargeIn: false, directory: DIRECTORY });
+
+  const injected = await until(() => h.of("inject_composer")[0]?.text, { label: "in-page fallback" });
+  assert.equal(injected, action, "the decided text reaches the cockpit even when CDP fails");
+  assert.equal(h.of("error").length, 0, "no silent composer error is emitted");
 });

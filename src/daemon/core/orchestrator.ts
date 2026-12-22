@@ -1357,10 +1357,9 @@ export class Orchestrator {
           }
           if (ctx.virgin) {
             // The decision layer committed to an action and no session id exists
-            // yet. Deliver the DECIDED text through trusted CDP input on the real
-            // web tab so the browser's genuine submit creates the session. No
-            // in-page `execCommand` fallback: it produced untrusted events and a
-            // false success. The web app — not the daemon — owns creation.
+            // yet. Hand the DECIDED text to the cockpit, which pastes it into
+            // Rune's real composer and clicks the native Send button; the web
+            // app — not the daemon — owns session creation.
             label("inject:composer", 3);
             this.log.info("new-session action committed by streamer", { text: d.text.slice(0, 120) });
             this.submitVirginAction(d.text);
@@ -1405,27 +1404,31 @@ export class Orchestrator {
     }
   }
 
-  /** Deliver a virgin-session committed action: in-page paste+Send on mobile (no zombies, no PC CDP), trusted CDP on desktop. */
+  /**
+   * Deliver a virgin-session committed action. In-page paste+Send works on
+   * desktop and mobile, local and remote (Tailscale) browsers: the browser's
+   * own web app creates the session with no orphan streamers. Optional CDP
+   * (`browser.cdp`) is only an opt-in enhancement for a local Chrome profile
+   * served by browser-proxy, with in-page delivery as its failure fallback.
+   */
   private submitVirginAction(text: string) {
-    if (this.out.isMobileFor?.("")) {
-      this.log.info("mobile new-session action: delegating in-page inject_composer to phone", { chars: text.length });
+    const inPage = () => {
+      this.log.info("new-session action: delegating in-page inject_composer to cockpit", { chars: text.length });
       this.out.toSession("", { type: "inject_composer", sessionID: "", text });
+    };
+    if (this.composer && !this.out.isMobileFor?.("")) {
+      const origin = this.out.originFor?.("") ?? "";
+      void this.composer.submit(text, origin).then((result) => {
+        if (result.ok) {
+          this.log.info("trusted composer submitted new-session action", { chars: text.length });
+        } else {
+          this.log.warn("trusted composer failed; falling back to in-page inject_composer", { reason: result.reason });
+          inPage();
+        }
+      });
       return;
     }
-    const origin = this.out.originFor?.("") ?? "";
-    if (!this.composer) {
-      this.log.warn("trusted composer unavailable: action not delivered", { text: text.slice(0, 80) });
-      this.out.toSession("", { type: "error", message: "composer_unavailable" });
-      return;
-    }
-    void this.composer.submit(text, origin).then((result) => {
-      if (result.ok) {
-        this.log.info("trusted composer submitted new-session action", { chars: text.length });
-      } else {
-        this.log.error("trusted composer submit failed", { reason: result.reason, text: text.slice(0, 80) });
-        this.out.toSession("", { type: "error", message: `composer_${result.reason}` });
-      }
-    });
+    inPage();
   }
 
   // ---- speech --------------------------------------------------------------

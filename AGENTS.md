@@ -256,6 +256,8 @@ Each of these is covered by a test; treat the list as a specification.
 | Several live sessions | Voice on the focused one; the others surface blocking events with `sessionLabel`. |
 | `task` subagents | Folded into the parent; beats tagged with the subagent. |
 | Permission or question pending | Preempts narration, repeated twice, answerable by voice. |
+| Routine permission auto-grant | `<permission>` tag alone, **silent**: never narrate "la permission a été donnée pour…"; stale `no_pending_permission` → `<quiet/>`. Only a genuinely user-required decision or a real failure may add `<say>`. |
+| New-session voice action on any browser | `inject_composer` in-page paste + native Send on desktop, mobile, local and remote (Tailscale) browsers; optional `browser.cdp` is opt-in and falls back to in-page delivery on failure. |
 | Provider retry | Announced once per episode. |
 | Compaction / system failure | Emits `[SYSTEM]` event so `streamer` phrases the notice dynamically in the user's language; context reseeded. |
 | Streamer session grows | Summarized automatically past the prompt budget. |
