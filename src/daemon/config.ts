@@ -320,16 +320,28 @@ function applyEnv(cfg: Config, env: NodeJS.ProcessEnv) {
   if (env.OPENCODE_WEB_STREAM_TTS_MODE) cfg.tts.mode = env.OPENCODE_WEB_STREAM_TTS_MODE as Config["tts"]["mode"];
 }
 
-function readServicePassword(env: NodeJS.ProcessEnv): string {
+/**
+ * Locate the Basic-auth password of the running `opencode serve --service`.
+ * OpenCode 2 writes it to XDG_STATE_HOME/opencode/service.json when the service
+ * starts; older / manually configured installs keep it under
+ * XDG_CONFIG_HOME/opencode/service.json. Check the live state file first so a
+ * restarted service with a rotated password wins over an older config copy.
+ */
+export function readServicePassword(env: NodeJS.ProcessEnv = process.env): string {
   const xdgState = env.XDG_STATE_HOME || join(homedir(), ".local", "state");
-  const candidates = [env.OPENCODE_SERVICE_JSON, join(xdgState, "opencode", "service.json")].filter(Boolean) as string[];
+  const xdgConfig = env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  const candidates = [
+    env.OPENCODE_SERVICE_JSON,
+    join(xdgState, "opencode", "service.json"),
+    join(xdgConfig, "opencode", "service.json"),
+  ].filter(Boolean) as string[];
   for (const p of candidates) {
     if (!existsSync(p)) continue;
     try {
       const parsed = JSON.parse(readFileSync(p, "utf8")) as { password?: unknown };
       if (typeof parsed.password === "string" && parsed.password) return parsed.password;
     } catch {
-      // ignore unreadable state file
+      // ignore unreadable service file
     }
   }
   return "";

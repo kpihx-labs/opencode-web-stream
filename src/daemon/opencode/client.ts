@@ -14,6 +14,10 @@ import type { ScopedLogger } from "../log.js";
 /**
  * Dual-protocol client for OpenCode HTTP server (supports both V2 `/api/*`
  * + `/api/event` and legacy V1 `/session/*` + `/global/event`).
+ *
+ * OpenCode 2's `serve --service` requires HTTP Basic auth using the password
+ * written to `service.json`. That file can appear or rotate after the daemon
+ * starts, so credentials are refreshed on 401 via `passwordProvider`.
  */
 
 export type WithParts = { info: MessageInfo; parts: Part[] };
@@ -39,6 +43,8 @@ export type ClientOptions = {
   baseUrl: string;
   username?: string;
   password?: string;
+  /** Re-read the service password on 401 (handles late creation / rotation). */
+  passwordProvider?: () => string | undefined;
   apiMode?: ApiMode;
   fetch?: FetchLike;
   log?: ScopedLogger;
@@ -48,7 +54,10 @@ export type ClientOptions = {
 export class OpencodeClient {
   readonly baseUrl: string;
   private readonly fetchImpl: FetchLike;
-  private readonly auth?: string;
+  private readonly username: string;
+  private readonly staticPassword?: string;
+  private readonly passwordProvider?: () => string | undefined;
+  private auth?: string;
   private readonly log?: ScopedLogger;
   private readonly defaultTimeoutMs: number;
   private mode: "v1" | "v2" | undefined;
@@ -61,13 +70,30 @@ export class OpencodeClient {
     this.fetchImpl = opts.fetch ?? fetch;
     this.log = opts.log;
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 15000;
+    this.username = opts.username || "opencode";
+    this.staticPassword = opts.password;
+    this.passwordProvider = opts.passwordProvider;
     if (opts.apiMode === "v1" || opts.apiMode === "v2") {
       this.mode = opts.apiMode;
     }
-    if (opts.password) {
-      const user = opts.username || "opencode";
-      this.auth = `Basic ${Buffer.from(`${user}:${opts.password}`).toString("base64")}`;
-    }
+    this.auth = this.buildAuth();
+  }
+
+  private buildAuth(refresh = false): string | undefined {
+    // Explicit config/env password wins at startup; on 401 prefer the live
+    // service.json password so a rotated service credential recovers.
+    const password = refresh
+      ? this.passwordProvider?.() || this.staticPassword
+      : this.staticPassword || this.passwordProvider?.();
+    return password ? `Basic ${Buffer.from(`${this.username}:${password}`).toString("base64")}` : undefined;
+  }
+
+  /** Returns true when the Basic-auth header changed. */
+  private refreshAuth(): boolean {
+    const next = this.buildAuth(true);
+    if (next === this.auth) return false;
+    this.auth = next;
+    return true;
   }
 
   headers(directory?: string, extra: Record<string, string> = {}): Record<string, string> {
@@ -77,16 +103,25 @@ export class OpencodeClient {
     return h;
   }
 
-  async resolveMode(): Promise<"v1" | "v2"> {
-    if (this.mode) return this.mode;
+  async resolveMode(force = false): Promise<"v1" | "v2"> {
+    if (this.mode && !force) return this.mode;
     if (this.probing) return this.probing;
     this.probing = (async () => {
+      let detected: "v1" | "v2" = "v1";
       try {
-        await this.request<unknown>("GET", "/api/info", { timeoutMs: 2500 });
-        this.mode = "v2";
+        const res = await this.fetchImpl(new URL(this.baseUrl + "/api/info"), {
+          method: "GET",
+          headers: this.headers(),
+          signal: AbortSignal.timeout(2500),
+        });
+        // Only OpenCode 2 exposes /api/info. A 401 proves V2 as well: V1
+        // returns 404 there (or serves the SPA fallback), never 401.
+        detected = res.status === 200 || res.status === 401 ? "v2" : "v1";
+        await res.body?.cancel().catch(() => undefined);
       } catch {
-        this.mode = "v1";
+        detected = "v1";
       }
+      this.mode = detected;
       this.probing = undefined;
       this.log?.info("detected opencode API mode", { mode: this.mode });
       return this.mode;
@@ -108,13 +143,31 @@ export class OpencodeClient {
     const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(new Error("timeout")), timeoutMs) : undefined;
     const onOuterAbort = () => controller.abort(opts.signal?.reason ?? new Error("aborted"));
     opts.signal?.addEventListener("abort", onOuterAbort, { once: true });
-    try {
-      const res = await this.fetchImpl(url, {
+    const send = () => {
+      const headers = this.headers(opts.directory, opts.body === undefined ? {} : { "content-type": "application/json" });
+      return this.fetchImpl(url, {
         method,
-        headers: this.headers(opts.directory, opts.body === undefined ? {} : { "content-type": "application/json" }),
+        headers,
         body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
         signal: controller.signal,
       });
+    };
+    try {
+      let res = await send();
+      if (res.status === 401) {
+        // The service password may have been written or rotated after startup.
+        const changed = this.refreshAuth();
+        this.mode = undefined;
+        if (changed) {
+          await res.text().catch(() => "");
+          res = await send();
+        }
+      }
+      if (res.status === 405 || (res.ok && (res.headers.get("content-type") ?? "").includes("text/html"))) {
+        // The SPA fallback answers unknown GET paths with index.html and
+        // returns 405 for unsupported methods; re-probe the API mode next time.
+        this.mode = undefined;
+      }
       if (!res.ok) {
         const text = await res.text().catch(() => "");
         throw new OpencodeHttpError(res.status, method, path, text);
@@ -483,27 +536,45 @@ export class OpencodeClient {
     const idleTimeoutMs = hooks.idleTimeoutMs ?? 40000;
     while (!hooks.signal.aborted) {
       const mode = await this.resolveMode();
+      // OpenCode 2 emits a single `: heartbeat` on connect and no periodic
+      // keepalive; an idle timeout would drop a healthy, quiet stream.
+      const effectiveIdleMs = mode === "v2" ? 0 : idleTimeoutMs;
       const ssePath = mode === "v2" ? "/api/event" : "/global/event";
       const attempt = new AbortController();
       const stop = () => attempt.abort(new Error("stopped"));
       hooks.signal.addEventListener("abort", stop, { once: true });
       let idleTimer: NodeJS.Timeout | undefined;
       const bump = () => {
+        if (!effectiveIdleMs) return;
         if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => attempt.abort(new Error("sse idle")), idleTimeoutMs);
+        idleTimer = setTimeout(() => attempt.abort(new Error("sse idle")), effectiveIdleMs);
       };
       try {
         const res = await this.fetchImpl(this.baseUrl + ssePath, {
           headers: this.headers(undefined, { accept: "text/event-stream" }),
           signal: attempt.signal,
         });
-        if (!res.ok || !res.body) {
+        if (res.status === 401) {
+          this.refreshAuth();
+          this.mode = undefined;
           throw new OpencodeHttpError(res.status, "GET", ssePath, await res.text().catch(() => ""));
+        }
+        const contentType = res.headers.get("content-type") ?? "";
+        if (!res.ok || !res.body || !contentType.includes("text/event-stream")) {
+          // OpenCode 2's SPA fallback returns index.html with HTTP 200 for
+          // unknown GET routes such as /global/event. That is not an SSE
+          // stream: never report it as connected, and back off to avoid a spin.
+          if (res.ok) {
+            this.mode = undefined;
+            backoff = Math.max(backoff, 2000);
+          }
+          const text = await res.text().catch(() => "");
+          throw new OpencodeHttpError(res.status, "GET", ssePath, `${contentType} ${text}`);
         }
         backoff = 500;
         hooks.onOpen?.();
         bump();
-        for await (const data of readSse(res.body)) {
+        for await (const data of readSse(res.body, bump)) {
           bump();
           let parsed: unknown;
           try {
@@ -894,7 +965,7 @@ export function normalizeEnvelope(raw: unknown): GlobalEnvelope | undefined {
 }
 
 /** Parse a text/event-stream body into the `data` payload of each event. */
-export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+export async function* readSse(body: ReadableStream<Uint8Array>, onActivity?: () => void): AsyncGenerator<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -903,6 +974,7 @@ export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      onActivity?.();
       buffer += decoder.decode(value, { stream: true });
       let idx: number;
       while ((idx = buffer.indexOf("\n")) >= 0) {

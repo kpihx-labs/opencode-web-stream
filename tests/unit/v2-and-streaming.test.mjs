@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { readFileSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DEFAULTS, loadConfig } from "../../dist/daemon/config.js";
+import { dirname, join } from "node:path";
+import { DEFAULTS, loadConfig, readServicePassword } from "../../dist/daemon/config.js";
 import { OpencodeClient } from "../../dist/daemon/opencode/client.js";
 import { DecisionEngine } from "../../dist/daemon/engines/decision.js";
 import { SttEngine } from "../../dist/daemon/engines/stt.js";
@@ -502,4 +502,132 @@ test("ExecutionLedger tracks running tools, subagents, recent completed tools, a
   assert.match(rendered, /recent_completed_tools \(1\):/);
   assert.match(rendered, /recent_chat_notes \(1\):/);
   assert.match(rendered, /latest_screen_text:\nListing ENSTA et Telecom\.\.\./);
+});
+
+test("V2 auth 401 does not fall back to V1; late service password is picked up on SSE", async (t) => {
+  const requests = [];
+  let password = "";
+  let sseCount = 0;
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      requests.push({ method: req.method, url: req.url, auth: req.headers.authorization, body });
+      const authorized = Boolean(password) && req.headers.authorization === `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
+      if (!authorized && (password || req.url === "/api/event")) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ _tag: "UnauthorizedError", message: "Authentication required" }));
+        return;
+      }
+      if (req.url === "/api/info") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ _tag: "UnauthorizedError", message: "Authentication required" }));
+        return;
+      }
+      if (req.url === "/api/event") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ id: "e0", type: "server.connected", data: { stream: "s1" } })}\n\n`);
+        sseCount++;
+        req.on("close", () => res.end());
+        return;
+      }
+      // OpenCode 2 SPA fallback: unknown paths return index.html with HTTP 200.
+      if (req.url === "/global/event" || req.url === "/session") {
+        res.writeHead(req.method === "POST" ? 405 : 200, { "content-type": "text/html" });
+        res.end("<!doctype html><html>...</html>");
+        return;
+      }
+      if (req.url === "/api/session" && req.method === "POST") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: { id: "ses_new", title: "t", location: { directory: "/repo" }, time: { created: 1, updated: 1 } } }));
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => {
+    server.closeAllConnections?.();
+    return new Promise((r) => server.close(r));
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const client = new OpencodeClient({ baseUrl, passwordProvider: () => password, log });
+
+  // Simulate the daemon starting before `opencode service start` writes service.json.
+  assert.equal(await client.resolveMode(), "v2");
+  const abort = new AbortController();
+  t.after(() => abort.abort());
+  const opens = [];
+  const sub = client.subscribeGlobal(() => {}, {
+    signal: abort.signal,
+    onOpen: () => opens.push(Date.now()),
+    idleTimeoutMs: 500,
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(opens.length, 0, "must not report connected on an unauthorized stream");
+
+  password = "live-service-secret";
+  await new Promise((r) => setTimeout(r, 1700));
+  abort.abort();
+  await sub;
+
+  assert.ok(sseCount >= 1, "should connect to /api/event once the password appears");
+  assert.ok(opens.length >= 1, "should report the SSE stream as connected");
+  assert.ok(requests.some((r) => r.url === "/api/info"), "must probe V2 /api/info, never POST /session");
+  assert.ok(!requests.some((r) => r.url === "/global/event"), "must never use the V1 SSE route on OpenCode 2");
+  assert.ok(
+    requests.some((r) => r.url === "/api/event" && r.auth === `Basic ${Buffer.from("opencode:live-service-secret").toString("base64")}`),
+    "must send Basic auth with the live service password",
+  );
+  const session = await client.createSession("/repo", { title: "t" });
+  assert.equal(session.id, "ses_new");
+  assert.ok(requests.some((r) => r.method === "POST" && r.url === "/api/session"));
+});
+
+test("SPA HTML fallback on /global/event is not treated as an SSE stream", async (t) => {
+  let globalEventHits = 0;
+  const server = createServer((req, res) => {
+    if (req.url === "/api/info") {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+      return;
+    }
+    if (req.url === "/global/event") {
+      globalEventHits++;
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<!doctype html><html>opencode web</html>");
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => {
+    server.closeAllConnections?.();
+    return new Promise((r) => server.close(r));
+  });
+  const client = new OpencodeClient({ baseUrl: `http://127.0.0.1:${server.address().port}`, log });
+  const abort = new AbortController();
+  t.after(() => abort.abort());
+  let opened = 0;
+  const sub = client.subscribeGlobal(() => {}, { signal: abort.signal, onOpen: () => opened++ });
+  await new Promise((r) => setTimeout(r, 700));
+  abort.abort();
+  await sub;
+  assert.equal(opened, 0, "HTML fallback must never fire onOpen");
+  assert.ok(globalEventHits <= 2, `backoff must avoid a 500ms spin (got ${globalEventHits} hits)`);
+});
+
+test("readServicePassword falls back to XDG config service.json", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ows-svc-"));
+  try {
+    const file = join(dir, "opencode", "service.json");
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ hostname: "127.0.0.1", port: 49374, password: "cfg-secret" }));
+    assert.equal(readServicePassword({ XDG_STATE_HOME: join(dir, "empty-state"), XDG_CONFIG_HOME: dir }), "cfg-secret");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

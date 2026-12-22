@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { loadConfig, type Config } from "./config.js";
+import { loadConfig, readServicePassword, type Config } from "./config.js";
 import { Logger } from "./log.js";
 import { OpencodeClient } from "./opencode/client.js";
 import { Registry } from "./core/registry.js";
@@ -36,6 +36,7 @@ export async function startDaemon(cfg: Config, opts: { fetch?: typeof fetch; log
     baseUrl: cfg.opencode.url,
     username: cfg.opencode.username,
     password: cfg.opencode.password,
+    passwordProvider: () => readServicePassword(),
     fetch: opts.fetch,
     log: logger.scope("opencode"),
   });
