@@ -81,6 +81,11 @@ export class DaemonLink {
       if (msg.type === "reload") {
         log.warn("daemon asked for a reload", msg.reason);
         this.close();
+        try {
+          location.reload();
+        } catch {
+          // Non-browser test harness without a Location; closing the socket is enough.
+        }
         return;
       }
       try {

@@ -140,7 +140,7 @@ malformed answer is never read aloud by accident.
 <inject mode="queue|interrupt">…</inject>      instruction for the main agent
 <permission answer="once|always|reject"/>
 <question answers='[["Label"]]'/>
-<control action="mute|unmute|stop|repeat|slower|faster|digest|full"/>
+<control action="mute|unmute|stop|repeat|slower|faster|digest|full|no_delegate|delegate"/>
 <learn heard="…" canonical="…"/>
 ```
 
@@ -267,7 +267,9 @@ Each of these is covered by a test; treat the list as a specification.
 | User speaks over the voice | Audio pauses immediately (`pausedItem` + `resumeOffsetSec`); false barge-in resumes from the exact millisecond. |
 | Microphone hears the voice | Single-path WebRTC loopback echo cancellation (`setLoopbackActive`), ducked threshold (+900 ms tail), and `streamer` sees `last_spoken` in `[VOICE]` to ignore echoes in any language. |
 | Hex `no-speech` on ambient sound | Treated cleanly as empty transcript (`{ text: "" }`), never disables Hex STT. |
-| User asks for action / lookup | **Action + Speech in parallel:** whenever facts are not already in context, `streamer` MUST emit `<inject>` + `<say>` together, NEVER promise to check inside `<reply>` alone. |
+| User asks for action / lookup | **Action + Speech in parallel:** whenever facts are not already in context and delegation is enabled, `streamer` MUST emit `<inject>` + `<say>` together, NEVER promise to check inside `<reply>` alone. |
+| Delegation disabled (context-only button) | `delegation: disabled (context_only)` in `[VOICE]`/`[CONTEXT]`; the daemon drops every `<inject>` before execution, including virgin composer actions. `streamer` answers only from context or states in one sentence what it does not have, with no promise to look it up. |
+| Live enabled mid-session | `hydrate()` rebuilds `[TURN ACTIONS]` from tool parts strictly after the last user message; `contextBlock()` and `[VOICE]` carry a bounded summary of shell commands, outputs and edits, so follow-up questions about them are answered by `<reply>` without `<inject>`. |
 | Cough, "hmm", noise | Discarded by duration, then by the streamer. |
 | Unknown term | Streamer picks the likeliest and says so; `<learn>` makes it permanent. |
 | Injection while busy | Queued and picked up next step; `interrupt` aborts first. |
@@ -552,3 +554,4 @@ A working voice turn logs `live on`, `streamer session created`, then
 | A robotic browser voice instead of the local one | The daemon cannot reach the TTS endpoint | `/api/status` shows `tts.engine: "browser"` |
 | Words are transcribed but never acted on | The streamer answered off-format | `journalctl … \| jq 'select(.msg=="streamer decided")'` shows what it returned |
 | Everything works, then goes silent | Live was toggled off, or the session changed | `/api/status` lists the live sessions |
+| Delegates even though the answer is visible | Context-only mode is off, or the action is outside `[TURN ACTIONS]` | Check `delegation` in `[VOICE]` logs and `noDelegate` in `/api/status`; toggle the `no-delegate` chip |

@@ -34,6 +34,7 @@ const VOICE_PLUGIN_SELECT = "select.opencode-web-voice-plugin-lang-select";
 const LIVE_KEY = "opencodeWebStream.live";
 const MUTE_KEY = "opencodeWebStream.muted";
 const MIC_KEY = "opencodeWebStream.mic";
+const NO_DELEGATE_KEY = "opencodeWebStream.noDelegate";
 /** A barge-in with no words behind it: resume rather than sit in silence. */
 const FALSE_BARGE_IN_MS = 2200;
 
@@ -92,6 +93,7 @@ class CockpitApp {
   private muted = readFlag(MUTE_KEY, false);
   private micEnabled = readFlag(MIC_KEY, true);
   private digest = true;
+  private noDelegate = readFlag(NO_DELEGATE_KEY, false);
   private serverEars = false;
   private serverVoice = false;
   private sttEngine: "browser" | "server" | "hex" = "hex";
@@ -131,6 +133,14 @@ class CockpitApp {
         this.digest = !this.digest;
         this.link.send({ type: "prefs", sessionID: this.sessionID, digest: this.digest });
         this.ui.update({ digest: this.digest });
+      },
+      onToggleNoDelegate: () => {
+        this.noDelegate = !this.noDelegate;
+        // Only the new-session page writes the global default; established
+        // sessions keep a per-session preference owned by the daemon.
+        if (!this.sessionID) writeFlag(NO_DELEGATE_KEY, this.noDelegate);
+        this.link.send({ type: "prefs", sessionID: this.sessionID, noDelegate: this.noDelegate });
+        this.ui.update({ noDelegate: this.noDelegate, noDelegatePending: false });
       },
       onCycleLang: () => this.cycleLanguage(),
       onToggleSttMode: () => this.toggleSttMode(),
@@ -185,7 +195,7 @@ class CockpitApp {
     this.sessionCandidate = this.sessionID;
     this.ui.mount();
     this.updateSessionBadge();
-    this.ui.update({ muted: this.muted, micEnabled: this.micEnabled, digest: this.digest, state: "idle", lang: this.lang, sttMode: this.sttMode, sttAvailable: this.sttAvailable });
+    this.ui.update({ muted: this.muted, micEnabled: this.micEnabled, digest: this.digest, noDelegate: this.noDelegate, noDelegatePending: true, state: "idle", lang: this.lang, sttMode: this.sttMode, sttAvailable: this.sttAvailable });
     this.refreshDirState();
     this.link.open();
     void this.refreshStatus();
@@ -341,6 +351,9 @@ class CockpitApp {
     this.sessionID = next;
     if (nextDirectory) this.directory = nextDirectory;
     this.lastMetaKey = "";
+    // Never guess from the global default on a session switch: mark the chip
+    // pending until the daemon's authoritative state/status arrives.
+    this.ui.update({ noDelegatePending: true });
     this.refreshDirState();
     this.link.attach(next, this.directory, !document.hidden, this.currentUiMeta());
     this.updateSessionBadge();
@@ -795,12 +808,25 @@ class CockpitApp {
         this.serverVoice = msg.status.tts.ready;
         this.applySttStatus(msg.status.stt);
         if (msg.status.speech?.languages?.length) this.languages = msg.status.speech.languages;
-        this.applySttStatus(msg.status.stt);
-      this.ui.update({ connected: msg.status.opencode.connected, serverVoice: this.serverVoice, serverEars: this.serverEars, sttEngine: this.sttEngine, sttMode: this.sttMode, sttAvailable: this.sttAvailable });
+        const snap = msg.status.sessions.find((s) => s.sessionID === this.sessionID);
+        let noDelegatePending = true;
+        if (!this.sessionID && msg.status.defaultNoDelegate !== undefined) {
+          this.noDelegate = msg.status.defaultNoDelegate;
+          writeFlag(NO_DELEGATE_KEY, this.noDelegate);
+          noDelegatePending = false;
+        } else if (snap?.noDelegate !== undefined) {
+          this.noDelegate = snap.noDelegate;
+          noDelegatePending = false;
+        }
+        this.ui.update({ connected: msg.status.opencode.connected, serverVoice: this.serverVoice, serverEars: this.serverEars, sttEngine: this.sttEngine, sttMode: this.sttMode, sttAvailable: this.sttAvailable, noDelegate: this.noDelegate, noDelegatePending });
         return;
       }
       case "state": {
         if (msg.sessionID !== this.sessionID) return;
+        if (msg.noDelegate !== undefined) {
+          this.noDelegate = msg.noDelegate;
+          this.ui.update({ noDelegate: this.noDelegate, noDelegatePending: false });
+        }
         this.ui.update({ state: msg.state });
         return;
       }
@@ -848,7 +874,7 @@ class CockpitApp {
         return;
       }
       case "control": {
-        this.applyControl(msg.action);
+        this.applyControl(msg.action, msg.sessionID);
         return;
       }
       case "error": {
@@ -873,7 +899,7 @@ class CockpitApp {
     }
   }
 
-  private applyControl(action: string) {
+  private applyControl(action: string, sessionID = "") {
     switch (action) {
       case "mute":
         this.muted = true;
@@ -902,6 +928,16 @@ class CockpitApp {
       case "full":
         this.digest = false;
         this.ui.update({ digest: false });
+        return;
+      case "no_delegate":
+        this.noDelegate = true;
+        if (!sessionID) writeFlag(NO_DELEGATE_KEY, true);
+        this.ui.update({ noDelegate: true, noDelegatePending: false });
+        return;
+      case "delegate":
+        this.noDelegate = false;
+        if (!sessionID) writeFlag(NO_DELEGATE_KEY, false);
+        this.ui.update({ noDelegate: false, noDelegatePending: false });
         return;
       default:
         return;
@@ -950,6 +986,7 @@ class CockpitApp {
       muted: this.muted,
       micEnabled: this.micEnabled,
       digest: this.digest,
+      noDelegate: this.noDelegate,
       lang: this.lang,
       serverEars: this.serverEars,
       sttEngine: this.sttEngine,

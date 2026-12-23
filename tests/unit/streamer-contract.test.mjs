@@ -31,3 +31,28 @@ for (const [label, path] of [
     assert.match(text, /emit \*\*only\*\* that tag — \*\*no `<say>`/i);
   });
 }
+
+for (const [label, path] of [
+  ["repo contract", REPO],
+  ["deployed agent", DEPLOYED],
+]) {
+  test(`${label}: delegation is context-first and context-only mode forbids inject`, () => {
+    const text = readFileSync(path, "utf8");
+    assert.match(text, /# Delegation disabled \(context-only mode\)/i);
+    assert.match(text, /delegation: disabled \(context_only\)/i);
+    assert.match(text, /NEVER emit `<inject>`\*\*, whatever the request looks like/i);
+    assert.match(text, /\[TURN ACTIONS\]/);
+    assert.match(text, /covers everything derivable from/i);
+    // No affirmative <inject> instruction inside the context-only section.
+    const section = text.split("# Delegation disabled (context-only mode)")[1].split("# Identity, language & delivery")[0];
+    assert.doesNotMatch(section, /emit `<inject mode=/i);
+    assert.doesNotMatch(section, /Use `<inject mode="interrupt">`/i);
+  });
+}
+
+test("decision prompt routes questions about shell commands and edits to from-context triage", () => {
+  const DECISION = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "agent", "decision.prompt.json");
+  const prompt = JSON.parse(readFileSync(DECISION, "utf8"));
+  assert.match(prompt.voice.fromContext.instructions, /shell commands/i);
+  assert.match(prompt.voice.fromContext.instructions, /file edits already made/i);
+});

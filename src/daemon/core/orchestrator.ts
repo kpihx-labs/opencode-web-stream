@@ -12,6 +12,7 @@ import type {
   SessionStatus,
   ToolPart,
 } from "../../shared/opencode-events.js";
+import { DELEGATION_DISABLED } from "../../shared/protocol.js";
 import { isTextPart, isToolPart } from "../../shared/opencode-events.js";
 import { MAX_UTTERANCE_CHARS, type ControlAction, type LiveState, type ServerMessage, type SessionSnapshot, type SpeechKind, type Utterance } from "../../shared/protocol.js";
 import { shortLang, type Config } from "../config.js";
@@ -50,6 +51,8 @@ export type Outbound = {
   originFor?(sessionID: string): string | undefined;
   /** True when the active cockpit for this session is a remote mobile browser (Android/iOS). */
   isMobileFor?(sessionID: string): boolean;
+  /** Push fresh status snapshots to all cockpits (used by voice-side control changes). */
+  broadcastStatus?(): void;
 };
 
 type AnswerStream = {
@@ -90,7 +93,7 @@ export type Session = {
   clarify?: { question: string; transcript: string; at: number };
   lastSpoken?: string;
   lastHeard?: { raw: string; corrected: string };
-  prefs: { digest: boolean; muted: boolean };
+  prefs: { digest: boolean; muted: boolean; noDelegate: boolean };
   /** Two-letter code of the language the user last spoke in. */
   lang: string;
   userMessages: Set<string>;
@@ -187,7 +190,11 @@ export class Orchestrator {
         },
         (beat) => this.onBeat(beat),
       ),
-      prefs: { digest: prefs.digest ?? this.cfg.answer.mode === "digest", muted: prefs.muted ?? false },
+      prefs: {
+        digest: prefs.digest ?? this.cfg.answer.mode === "digest",
+        muted: prefs.muted ?? false,
+        noDelegate: prefs.noDelegate ?? this.registry.prefs("*").noDelegate ?? false,
+      },
       lang: this.registry.prefs(id).lang ?? this.cfg.speech.default,
       userMessages: new Set(),
       finishedAnswers: new Set(),
@@ -262,12 +269,15 @@ export class Orchestrator {
       agent: s.agent,
       model: s.model,
       digest: s.prefs.digest,
+      noDelegate: s.prefs.noDelegate,
     };
   }
 
   snapshots(): SessionSnapshot[] {
+    // Include non-live sessions so every cockpit viewing the same session sees
+    // authoritative noDelegate updates without having to re-attach.
     return [...this.sessions.values()]
-      .filter((s) => s.id && s.live && !this.isStreamer(s.id))
+      .filter((s) => s.id && !this.isStreamer(s.id))
       .map((s) => this.snapshot(s.id)!)
       .filter(Boolean);
   }
@@ -357,7 +367,18 @@ export class Orchestrator {
       this.log.warn("hydrate: session lookup failed", { sessionID: s.id, error: e instanceof Error ? e.message : String(e) });
     }
     try {
-      const msgs = await this.client.messages(s.id, s.directory, 12);
+      const msgs = await this.client.messages(s.id, s.directory, 40);
+      let lastUserAt = 0;
+      for (const m of msgs) {
+        if (m.info.role === "user" && (m.info.time?.created ?? 0) >= lastUserAt) lastUserAt = m.info.time.created;
+      }
+      // Rebuild the current user turn's action ledger strictly from the last
+      // prompt onward, so enabling live mid-session carries shell commands,
+      // outputs and edits into [TURN ACTIONS] without stale history.
+      // If the last prompt predates the fetch window, bound the cutoff to the
+      // oldest fetched message (fail closed: never 0, which would admit stale
+      // live tool events from earlier turns).
+      s.ledger.setTurnStart(lastUserAt || msgs[0]?.info.time?.created || Date.now());
       for (const m of msgs) {
         const text = m.parts
           .filter((p) => isTextPart(p) && !(p as { synthetic?: boolean }).synthetic)
@@ -383,7 +404,8 @@ export class Orchestrator {
         for (const p of m.parts) {
           s.partTypes.set(p.id, p.type);
           if (isToolPart(p)) {
-            s.ledger.onTool(p, s.id, undefined);
+            const at = p.state.time?.end ?? p.state.time?.start ?? m.info.time.created;
+            s.ledger.onTool(p, s.id, undefined, at);
             if (p.state.status === "completed" && p.state.output) {
               this.recordFinding(s, p.tool, p.state.output);
             }
@@ -515,9 +537,11 @@ export class Orchestrator {
     if (roleDesc) lines.push(`agent role: ${excerpt(roleDesc, 260)}`);
     if (s.model?.providerID) lines.push(`active model: ${s.model.providerID}/${s.model.modelID}`);
     lines.push(`session is ${s.status}`);
+    lines.push(`delegation: ${s.prefs.noDelegate ? DELEGATION_DISABLED : "enabled"}`);
     if (s.userPrompt) lines.push(`latest prompt from user: ${excerpt(s.userPrompt, 400)}`);
     if (s.lastAnswer) lines.push(`latest answer (summary):\n${s.lastAnswer.slice(0, 1400)}`);
     if (s.recentFindings.length) lines.push(`recent tool findings:\n${s.recentFindings.slice(-2).join("\n").slice(0, 800)}`);
+    if (s.ledger.turnActions.length) lines.push(s.ledger.renderTurnActions());
     lines.push(`answer reading mode: ${s.prefs.digest ? "digest" : "full"}`);
     lines.push(`languages: ${this.cfg.speech.languages.join(", ")} (default ${this.cfg.speech.default}); user last spoke ${s.lang}`);
     lines.push(renderLexiconContext(lexicon, this.registry.aliases(), Math.min(80, this.cfg.lexicon.contextTerms)));
@@ -1060,6 +1084,7 @@ export class Orchestrator {
     s.userPrompt = trimmed;
     s.userPromptAt = Date.now();
     s.ledger.setTask(trimmed, s.userPromptAt);
+    s.ledger.setTurnStart(s.userPromptAt);
     s.beats.flush("phase");
     if (s.answer) this.finishAnswer(s);
     s.clarify = undefined;
@@ -1351,6 +1376,11 @@ export class Orchestrator {
           break;
         }
         case "inject":
+          if (s.prefs.noDelegate) {
+            this.log.info("inject blocked by context-only mode", { sessionID: s.id, mode: d.mode });
+            label("inject:blocked(context_only)", 3);
+            break;
+          }
           if (ctx.source !== "voice") {
             this.log.warn("ignoring inject from non-voice source", { source: ctx.source, sessionID: s.id });
             break;
@@ -1387,7 +1417,7 @@ export class Orchestrator {
       }
     }
     if (ctx.transcript !== undefined) {
-      const corrected = decisions.find((d) => d.kind === "inject") as Extract<Decision, { kind: "inject" }> | undefined;
+      const corrected = s.prefs.noDelegate ? undefined : (decisions.find((d) => d.kind === "inject") as Extract<Decision, { kind: "inject" }> | undefined);
       s.lastHeard = { raw: ctx.transcript, corrected: corrected?.text ?? ctx.transcript };
       this.out.toSession(s.id, { type: "heard", sessionID: s.id, raw: ctx.transcript, corrected: corrected?.text ?? ctx.transcript, decision: decisionLabel });
       const quiet = decisions.every((d) => d.kind === "quiet" || d.kind === "learn");
@@ -1550,7 +1580,14 @@ export class Orchestrator {
       this.out.toSession("", { type: "heard", sessionID: "", raw, corrected: raw, decision: "…" });
       const lexicon = await this.lexiconFor(dir);
       const candidates = candidatesFor(raw, lexicon, this.registry.aliases(), { limit: this.cfg.lexicon.candidateTerms });
-      const lines = ["[VOICE]", `transcript: ${raw}`, `directory: ${dir}`, `language: ${s.lang}`, "session: new (not created yet)"];
+      const lines = [
+        "[VOICE]",
+        `transcript: ${raw}`,
+        `directory: ${dir}`,
+        `delegation: ${s.prefs.noDelegate ? DELEGATION_DISABLED : "enabled"}`,
+        `language: ${s.lang}`,
+        "session: new (not created yet)",
+      ];
       if (opts.bargeIn) lines.push(`spoken_over: ${excerpt(opts.spokenOver ?? "", 300)}`);
       if (candidates.length) {
         lines.push("candidates:");
@@ -1593,7 +1630,7 @@ export class Orchestrator {
     // Emit preliminary heard row IMMEDIATELY so the UI records user speech chronologically BEFORE any streamed reply!
     this.out.toSession(s.id, { type: "heard", sessionID: s.id, raw, corrected: raw, decision: "…" });
     const screenAnswer = (s.answer?.fullText.trim() || s.lastAnswer).trim();
-    const hasScreenData = screenAnswer.length > 80 || s.recentFindings.length > 0;
+    const hasScreenData = screenAnswer.length > 80 || s.recentFindings.length > 0 || s.ledger.turnActions.length > 0;
     let triage: "stop" | "noise" | "answer_from_context" | "pass" = "pass";
     if (this.decision?.isReady && !s.pending) {
       triage = await this.decision.triageVoice(raw, {
@@ -1620,6 +1657,7 @@ export class Orchestrator {
     const candidates = candidatesFor(raw, lexicon, this.registry.aliases(), { limit: this.cfg.lexicon.candidateTerms });
     const lines = ["[VOICE]", `transcript: ${raw}`];
     lines.push(`agent: ${s.agent || this.cfg.defaultAgent}`);
+    lines.push(`delegation: ${s.prefs.noDelegate ? DELEGATION_DISABLED : "enabled"}`);
     lines.push(`language: ${s.lang}${opts.lang ? ` (${opts.lang})` : ""}`);
     lines.push(`status: ${s.status}${s.answer ? " answering" : ""}`);
     if (opts.bargeIn) lines.push(`spoken_over: ${excerpt(opts.spokenOver ?? s.lastSpoken ?? "", 300)}`);
@@ -1642,6 +1680,9 @@ export class Orchestrator {
     if (s.recentFindings.length && triage === "answer_from_context") {
       lines.push(`findings:\n${s.recentFindings.slice(-2).join("\n").slice(0, 1200)}`);
     }
+    if (s.ledger.turnActions.length) {
+      lines.push(`actions_since_last_user_prompt:\n${s.ledger.renderTurnActions({ maxActions: 12, maxChars: triage === "answer_from_context" ? 2600 : 1600 })}`);
+    }
     if (s.todo) lines.push(`plan: ${excerpt(s.todo, 300)}`);
     if (triage === "answer_from_context" && hasScreenData) {
       lines.push("triage: answer_from_context");
@@ -1660,6 +1701,13 @@ export class Orchestrator {
     );
     const res = await this.askStreamer(s, "voice", lines.join("\n"), this.cfg.streamer.voiceTimeoutMs, "reply");
     if (!res) {
+      if (s.prefs.noDelegate) {
+        // Context-only mode is deterministic: never fall back to injecting raw
+        // speech into the main session when the streamer is unavailable.
+        this.log.warn("voice: streamer unavailable in context-only mode, refusing fallback inject", { sessionID });
+        this.out.toSession(s.id, { type: "heard", sessionID: s.id, raw, corrected: raw, decision: "quiet(context_only:streamer_unavailable)" });
+        return "context_only:no_streamer";
+      }
       // The streamer is unreachable: the safest useful thing is to queue the raw text.
       this.log.warn("voice: streamer unavailable, injecting raw transcript", { sessionID });
       this.scheduleInject(s, raw, "queue");
@@ -1731,6 +1779,10 @@ export class Orchestrator {
   // ---- actions on the main session ----------------------------------------
 
   private scheduleInject(s: Session, text: string, mode: "queue" | "interrupt") {
+    if (s.prefs.noDelegate) {
+      this.log.info("scheduleInject refused by context-only mode", { sessionID: s.id });
+      return;
+    }
     this.clearInject(s);
     const id = `inj_${randomUUID().slice(0, 8)}`;
     const delay = this.cfg.streamer.injectDelayMs;
@@ -1753,13 +1805,22 @@ export class Orchestrator {
     return true;
   }
 
-  private clearInject(s: Session) {
-    if (s.pendingInject) clearTimeout(s.pendingInject.timer);
+  private clearInject(s: Session, reason?: string) {
+    const pending = s.pendingInject;
+    if (pending) clearTimeout(pending.timer);
     s.pendingInject = undefined;
     s.ledger.setPendingInject(undefined);
+    if (pending && reason) {
+      this.out.toSession(s.id, { type: "inject_done", sessionID: s.id, injectId: pending.id, ok: false, error: reason });
+    }
   }
 
   private async executeInject(s: Session, id: string, text: string, mode: "queue" | "interrupt") {
+    if (s.prefs.noDelegate) {
+      this.log.info("executeInject refused by context-only mode", { sessionID: s.id });
+      this.out.toSession(s.id, { type: "inject_done", sessionID: s.id, injectId: id, ok: false, error: "context_only" });
+      return;
+    }
     if (!s.id || !s.directory) {
       this.log.error("inject without a session", { sessionID: s.id, directory: s.directory });
       this.out.toSession(s.id, { type: "inject_done", sessionID: s.id, injectId: id, ok: false, error: "no session" });
@@ -1889,7 +1950,34 @@ export class Orchestrator {
         if (s.answer) s.answer.suppressed = s.prefs.digest;
         this.out.toSession(s.id, { type: "control", sessionID: s.id, action });
         break;
+      case "no_delegate":
+      case "delegate": {
+        const off = action === "no_delegate";
+        if (!s.id) {
+          // Virtual new-session page: persist the global default, not key "".
+          this.setDefaultNoDelegate(off);
+        } else {
+          s.prefs.noDelegate = off;
+          this.registry.setPrefs(s.id, { noDelegate: off });
+          if (off) this.clearInject(s, "context_only");
+        }
+        this.out.toSession(s.id, { type: "control", sessionID: s.id, action });
+        this.out.broadcastStatus?.();
+        break;
+      }
     }
+  }
+
+  /** Effective context-only default for sessions created before a session id exists. */
+  get defaultNoDelegate(): boolean {
+    return this.registry.prefs("*").noDelegate ?? false;
+  }
+
+  /** Persist the context-only default for sessions created from the new-session page. */
+  setDefaultNoDelegate(enabled: boolean) {
+    this.registry.setPrefs("*", { noDelegate: enabled });
+    const virtual = this.sessions.get("");
+    if (virtual) virtual.prefs.noDelegate = enabled;
   }
 
   setPrefs(
@@ -1897,6 +1985,7 @@ export class Orchestrator {
     prefs: {
       digest?: boolean;
       muted?: boolean;
+      noDelegate?: boolean;
       lang?: string;
       agent?: string;
       model?: { providerID: string; modelID: string };
@@ -1914,8 +2003,14 @@ export class Orchestrator {
       this.out.toSession(s.id, { type: "control", sessionID: s.id, action: prefs.digest ? "digest" : "full" });
     }
     if (prefs.muted !== undefined) s.prefs.muted = prefs.muted;
+    if (prefs.noDelegate !== undefined) {
+      s.prefs.noDelegate = prefs.noDelegate;
+      if (s.prefs.noDelegate) this.clearInject(s, "context_only");
+      this.out.toSession(s.id, { type: "control", sessionID: s.id, action: s.prefs.noDelegate ? "no_delegate" : "delegate" });
+      this.out.broadcastStatus?.();
+    }
     if (prefs.lang !== undefined) this.setLanguage(s, prefs.lang);
-    this.registry.setPrefs(sessionID, { digest: prefs.digest, muted: prefs.muted });
+    this.registry.setPrefs(sessionID, { digest: prefs.digest, muted: prefs.muted, noDelegate: prefs.noDelegate });
     if (prefs.agent || prefs.model || prefs.modelLabel) {
       void this.syncClientMeta(s, { agent: prefs.agent, model: prefs.model, modelLabel: prefs.modelLabel }, { pushToServer: true });
     }

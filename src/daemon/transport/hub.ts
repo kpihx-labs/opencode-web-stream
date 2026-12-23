@@ -227,8 +227,11 @@ export class Hub implements Outbound {
           this.orchestrator.prewarm(msg.sessionID, client.directory, { agent: msg.agent, model: msg.model, modelLabel: msg.modelLabel });
           const snap = msg.sessionID ? this.orchestrator.snapshot(msg.sessionID) : undefined;
           if (snap) {
-            this.send(client, { type: "state", sessionID: msg.sessionID, state: snap.state, blocked: snap.blocked });
+            this.send(client, { type: "state", sessionID: msg.sessionID, state: snap.state, blocked: snap.blocked, noDelegate: snap.noDelegate });
             this.send(client, { type: "lexicon", sessionID: msg.sessionID, phrases: this.orchestrator.phrasesFor(msg.sessionID) });
+          } else if (!msg.sessionID) {
+            // New-session page: give the chip an authoritative default on SPA navigation.
+            void this.status().then((status) => this.send(client, { type: "status", status }));
           }
           return;
         }
@@ -244,7 +247,7 @@ export class Hub implements Outbound {
             modelLabel: msg.modelLabel,
           });
           if (!snap) this.send(client, { type: "error", message: "no_directory" });
-          else this.send(client, { type: "state", sessionID: msg.sessionID, state: snap.state, blocked: snap.blocked });
+          else this.send(client, { type: "state", sessionID: msg.sessionID, state: snap.state, blocked: snap.blocked, noDelegate: snap.noDelegate });
           this.broadcastStatus();
           return;
         }
@@ -270,9 +273,15 @@ export class Hub implements Outbound {
           this.orchestrator.onSpoken(msg.sessionID, msg.utteranceId, msg.completed, msg.heardText);
           return;
         case "prefs":
+          if (!msg.sessionID && msg.noDelegate !== undefined) {
+            this.orchestrator.setDefaultNoDelegate(msg.noDelegate);
+            this.broadcastStatus();
+            return;
+          }
           this.orchestrator.setPrefs(msg.sessionID, {
             digest: msg.digest,
             muted: msg.muted,
+            noDelegate: msg.noDelegate,
             lang: msg.lang,
             agent: msg.agent,
             model: msg.model,
@@ -318,7 +327,8 @@ export class Hub implements Outbound {
     }
   }
 
-  private broadcastStatus() {
+  /** Implement Outbound.broadcastStatus so voice-side controls sync every cockpit. */
+  broadcastStatus() {
     void this.status().then((status) => {
       for (const c of this.clients.values()) this.send(c, { type: "status", status });
     });
@@ -333,6 +343,7 @@ export class Hub implements Outbound {
       stt: this.deps.stt.describe(),
       decision: this.deps.decision?.describe(),
       speech: { languages: this.deps.cfg.speech.languages, default: this.deps.cfg.speech.default },
+      defaultNoDelegate: this.orchestrator.defaultNoDelegate,
       sessions: this.orchestrator.snapshots(),
     };
   }

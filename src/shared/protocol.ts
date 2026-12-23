@@ -7,7 +7,10 @@
  * instead of silently misbehaving.
  */
 
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
+
+/** Value carried in `[VOICE]` / `[CONTEXT]` when delegation is cancelled. */
+export const DELEGATION_DISABLED = "disabled (context_only)";
 
 /**
  * When a new voice turn arrives while the speaker is still reading the previous
@@ -81,6 +84,8 @@ export type SessionSnapshot = {
   model?: { providerID: string; modelID: string };
   /** Whether answers are reformulated via streamer digest rather than read raw. */
   digest?: boolean;
+  /** True when the cockpit cancelled delegation: streamer answers from context only. */
+  noDelegate?: boolean;
 };
 
 export type DaemonStatus = {
@@ -91,13 +96,15 @@ export type DaemonStatus = {
   decision?: { enabled: boolean; ready: boolean; model: string; url: string };
   /** Languages the daemon is configured for; the cockpit offers these plus "auto". */
   speech: { languages: string[]; default: string };
+  /** Context-only default applied to sessions created from the new-session page. */
+  defaultNoDelegate?: boolean;
   sessions: SessionSnapshot[];
 };
 
 export type ServerMessage =
   | { type: "hello"; status: DaemonStatus; speakerToken: string }
   | { type: "status"; status: DaemonStatus }
-  | { type: "state"; sessionID: string; state: LiveState; blocked?: SessionSnapshot["blocked"] }
+  | { type: "state"; sessionID: string; state: LiveState; blocked?: SessionSnapshot["blocked"]; noDelegate?: boolean }
   | { type: "speak"; utterance: Utterance }
   /** Cancel one utterance, one stream, or everything for a session. */
   | { type: "cancel"; sessionID: string; utteranceId?: string; streamId?: string }
@@ -136,7 +143,9 @@ export type ControlAction =
   | "slower"
   | "faster"
   | "digest"
-  | "full";
+  | "full"
+  | "no_delegate"
+  | "delegate";
 
 export type ClientMessage =
   /** Cockpit announces itself and the session it is looking at. */
@@ -165,7 +174,7 @@ export type ClientMessage =
   /** The cockpit finished (or gave up on) an utterance. */
   | { type: "spoken"; sessionID: string; utteranceId: string; completed: boolean; heardText?: string }
   /** Cockpit-local preference and meta changes worth syncing server-side. */
-  | { type: "prefs"; sessionID: string; digest?: boolean; muted?: boolean; lang?: string; agent?: string; model?: { providerID: string; modelID: string }; modelLabel?: string }
+  | { type: "prefs"; sessionID: string; digest?: boolean; muted?: boolean; noDelegate?: boolean; lang?: string; agent?: string; model?: { providerID: string; modelID: string }; modelLabel?: string }
   /** Direct control from a cockpit button rather than from voice. */
   | { type: "control"; sessionID: string; action: ControlAction }
   | { type: "visible"; sessionID: string; visible: boolean }

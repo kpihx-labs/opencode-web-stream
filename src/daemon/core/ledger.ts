@@ -44,6 +44,24 @@ export type ChatNote = {
   at: number;
 };
 
+/**
+ * One finished tool action within the current user turn. Unlike `recentTools`,
+ * this ledger is bounded by the timestamp of the last user prompt rather than
+ * by a sliding count, so a follow-up question about shell commands or edits
+ * made earlier in a long turn can still be answered from context.
+ */
+export type ActionRecord = {
+  at: number;
+  callID: string;
+  tool: string;
+  via?: string;
+  status: "completed" | "error";
+  input: string;
+  output: string;
+  file?: string;
+  diff?: string;
+};
+
 export class ExecutionLedger {
   status: SessionStatus["type"] = "idle";
   agent?: string;
@@ -58,6 +76,10 @@ export class ExecutionLedger {
   readonly subagents = new Map<string, SubagentInfo>();
   readonly recentTools: CompletedTool[] = [];
   readonly chatNotes: ChatNote[] = [];
+  /** Actions completed since `turnStartAt`; reset on each new user prompt. */
+  readonly turnActions: ActionRecord[] = [];
+  private turnStartAt = 0;
+  private seenActionIDs = new Set<string>();
 
   setMeta(meta: { agent?: string; modelKey?: string; directory?: string }) {
     if (meta.agent !== undefined) this.agent = meta.agent;
@@ -73,6 +95,25 @@ export class ExecutionLedger {
       this.chatNotes.length = 0;
     }
     this.lastActivityAt = now;
+  }
+
+  /** Start a new user turn: discard actions from previous turns. */
+  setTurnStart(at: number) {
+    this.turnStartAt = at;
+    this.turnActions.length = 0;
+    this.seenActionIDs.clear();
+  }
+
+  /** Deterministically record one completed tool action of the current user turn. */
+  recordAction(rec: ActionRecord) {
+    if (this.turnStartAt && rec.at < this.turnStartAt) return;
+    if (this.seenActionIDs.has(rec.callID)) return;
+    this.seenActionIDs.add(rec.callID);
+    this.turnActions.push(rec);
+    if (this.seenActionIDs.size > 200) {
+      const oldest = this.turnActions.shift();
+      if (oldest) this.seenActionIDs.delete(oldest.callID);
+    }
   }
 
   setPendingInject(inject: { text: string; mode: "queue" | "interrupt"; at: number } | undefined) {
@@ -196,6 +237,19 @@ export class ExecutionLedger {
       this.recentTools.push(rec);
       while (this.recentTools.length > 8) this.recentTools.shift();
     }
+    const inputObj = (st.input ?? {}) as Record<string, unknown>;
+    const editFile = typeof inputObj.filePath === "string" ? inputObj.filePath : typeof inputObj.path === "string" ? inputObj.path : undefined;
+    this.recordAction({
+      at: st.time?.end ?? st.time?.start ?? now,
+      callID: key,
+      tool: part.tool,
+      via,
+      status: rec.status,
+      input: condenseInput(part.tool, inputObj, 360),
+      output: excerpt(rawOut, 600),
+      file: /^(edit|write|apply_patch|patch)$/i.test(part.tool) ? editFile : undefined,
+      diff: /^(edit|write|apply_patch|patch)$/i.test(part.tool) ? summarizeDiff(inputObj) : undefined,
+    });
   }
 
   onChatNote(text: string, now = Date.now()): boolean {
@@ -296,4 +350,60 @@ export class ExecutionLedger {
     }
     return lines.join("\n");
   }
+
+  /**
+   * Synthetic, bounded summary of everything the main agent did since the last
+   * user prompt. Pure formatting: no relevance judgement, no keyword filtering.
+   */
+  renderTurnActions(opts: { maxActions?: number; maxChars?: number } = {}): string {
+    const maxActions = opts.maxActions ?? 16;
+    const maxChars = opts.maxChars ?? 2600;
+    const lines = ["[TURN ACTIONS]"];
+    if (this.turnStartAt) lines.push(`since_user_prompt: ${new Date(this.turnStartAt).toISOString()}`);
+    const total = this.turnActions.length;
+    const shown = this.turnActions.slice(-maxActions);
+    lines.push(`actions: ${total}${total > shown.length ? ` (showing last ${shown.length})` : ""}`);
+    for (const a of shown) {
+      const parts = [`- ${a.tool}${a.via ? ` via ${a.via}` : ""}${a.status === "error" ? " FAILED" : ""}`];
+      if (a.file) parts.push(`file=${a.file}`);
+      if (a.diff) parts.push(`diff: ${a.diff}`);
+      if (a.input) parts.push(`args: ${a.input}`);
+      if (a.output) parts.push(`out: ${a.output}`);
+      lines.push(parts.join(" | "));
+    }
+    const text = lines.join("\n");
+    const marker = "… [truncated]";
+    if (text.length > maxChars) {
+      if (maxChars <= marker.length) return marker.slice(0, Math.max(0, maxChars));
+      return text.slice(0, maxChars - marker.length) + marker;
+    }
+    return text;
+  }
+}
+
+/** Deterministic, compact diff summary for edit/write tool inputs. */
+function summarizeDiff(input: Record<string, unknown>): string {
+  const oldStr = typeof input.oldString === "string" ? input.oldString : "";
+  const newStr = typeof input.newString === "string" ? input.newString : "";
+  const content = typeof input.content === "string" ? input.content : typeof input.patch === "string" ? input.patch : "";
+  if (!oldStr && !newStr && !content) return "";
+  let added = 0;
+  let removed = 0;
+  let first = "";
+  if (oldStr || newStr) {
+    for (const line of oldStr.split("\n")) if (line.trim()) removed++;
+    for (const line of newStr.split("\n")) {
+      if (!line.trim()) continue;
+      added++;
+      if (!first) first = line.trim();
+    }
+  } else {
+    for (const line of content.split("\n")) {
+      if (line.startsWith("+") && !line.startsWith("+++")) {
+        added++;
+        if (!first) first = line.slice(1).trim();
+      } else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+    }
+  }
+  return `+${added}/-${removed}${first ? ` first: ${excerpt(first, 160)}` : ""}`;
 }

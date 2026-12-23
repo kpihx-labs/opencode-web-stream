@@ -64,6 +64,8 @@ Register `lens.plugin.json` with opencode-lens and proxy `/__stream__` and
 `/ws/stream` to the daemon. Lens reads the bundle once at startup, so every
 cockpit deploy is `npm run build && systemctl --user restart opencode-lens`.
 
+The cockpit's `delegate` / `context-only` chip cancels delegation deterministically: the daemon drops every `<inject>` before execution and the streamer answers from `[CONTEXT]`, `[LIVE STATE]`, `[TURN ACTIONS]`, `answer` and `findings` only, stating plainly when a fact is missing. Enabling live mid-session backfills `[TURN ACTIONS]` from shell commands and edits completed since the last user prompt, so questions about them are answered directly rather than delegated.
+
 Speech runs through any OpenAI-compatible transcription and synthesis endpoint;
 with none configured, the browser's own voice and recognition take over. The
 ordered runbook, with a verification step after each piece and a symptom table,
@@ -73,7 +75,7 @@ is [AGENTS.md, section 10](AGENTS.md#10-deploying-on-the-workstation).
 
 ```bash
 npm run typecheck   # daemon and cockpit
-npm test            # 104 tests, no network, no model, no microphone
+npm test            # 168 tests, no network, no model, no microphone
 ```
 
 The integration suite drives the real daemon against a fake OpenCode server

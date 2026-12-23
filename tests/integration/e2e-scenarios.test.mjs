@@ -8,7 +8,7 @@ import { FakeOpencode, until } from "../helpers/fake-opencode.mjs";
 import { startDaemon } from "../../dist/daemon/index.js";
 import { DEFAULTS } from "../../dist/daemon/config.js";
 import { Logger } from "../../dist/daemon/log.js";
-import { MAX_UTTERANCE_CHARS } from "../../dist/shared/protocol.js";
+import { MAX_UTTERANCE_CHARS, PROTOCOL_VERSION } from "../../dist/shared/protocol.js";
 
 const DIRECTORY = "/tmp/project";
 
@@ -59,7 +59,7 @@ test("long untagged digest reply is split into multiple bounded sentences, never
   const h = await setup();
   t.after(() => h.cleanup());
   const session = h.opencode.addSession({ id: "ses_long", directory: DIRECTORY });
-  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: 5, visible: true });
+  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: PROTOCOL_VERSION, visible: true });
   h.send({ type: "live", sessionID: session.id, enabled: true, directory: DIRECTORY });
   await until(() => h.opencode.prompts.some((p) => p.body.noReply), { label: "seeded" });
 
@@ -82,7 +82,7 @@ test("already-speaking answer stream is NOT cancelled mid-way when a markdown li
   const h = await setup({ answer: { mode: "full" } });
   t.after(() => h.cleanup());
   const session = h.opencode.addSession({ id: "ses_md", directory: DIRECTORY });
-  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: 5, visible: true });
+  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: PROTOCOL_VERSION, visible: true });
   h.send({ type: "live", sessionID: session.id, enabled: true, directory: DIRECTORY });
   await until(() => h.opencode.prompts.some((p) => p.body.noReply), { label: "seeded" });
 
@@ -107,7 +107,7 @@ test("fallback injection queues cleanly without hardcoded canned speech when str
   const h = await setup({ streamer: { voiceTimeoutMs: 60, beatTimeoutMs: 60 }, beats: { windowMs: 30 } });
   t.after(() => h.cleanup());
   const session = h.opencode.addSession({ id: "ses_fb", directory: DIRECTORY });
-  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: 5, visible: true });
+  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: PROTOCOL_VERSION, visible: true });
   h.send({ type: "live", sessionID: session.id, enabled: true, directory: DIRECTORY });
   await until(() => h.opencode.prompts.some((p) => p.body.noReply), { label: "seeded" });
 
@@ -124,7 +124,7 @@ test("late message.part.updated after session.idle does not double-speak an alre
   const h = await setup({ answer: { mode: "full" } });
   t.after(() => h.cleanup());
   const session = h.opencode.addSession({ id: "ses_dup", directory: DIRECTORY });
-  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: 5, visible: true });
+  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: PROTOCOL_VERSION, visible: true });
   h.send({ type: "live", sessionID: session.id, enabled: true, directory: DIRECTORY });
   await until(() => h.opencode.prompts.some((p) => p.body.noReply), { label: "seeded" });
 
@@ -147,7 +147,7 @@ test("preliminary heard arrives before reply speech and activeAnswerStreamId is 
   const h = await setup({ answer: { mode: "full" } });
   t.after(() => h.cleanup());
   const session = h.opencode.addSession({ id: "ses_chrono", directory: DIRECTORY });
-  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: 5, visible: true });
+  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: PROTOCOL_VERSION, visible: true });
   h.send({ type: "live", sessionID: session.id, enabled: true, directory: DIRECTORY });
   await until(() => h.opencode.prompts.some((p) => p.body.noReply), { label: "seeded" });
 
@@ -176,7 +176,7 @@ test("default digest mode never sends raw main-agent text to TTS and presents cl
   const h = await setup();
   t.after(() => h.cleanup());
   const session = h.opencode.addSession({ id: "ses_digest_def", directory: DIRECTORY });
-  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: 5, visible: true });
+  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: PROTOCOL_VERSION, visible: true });
   h.send({ type: "live", sessionID: session.id, enabled: true, directory: DIRECTORY });
   await until(() => h.opencode.prompts.some((p) => p.body.noReply), { label: "seeded" });
 
@@ -205,7 +205,7 @@ test("newer voice turn supersedes stalled voice turn without fallback-injecting 
   const h = await setup();
   t.after(() => h.cleanup());
   const session = h.opencode.addSession({ id: "ses_super", directory: DIRECTORY });
-  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: 5, visible: true });
+  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: PROTOCOL_VERSION, visible: true });
   h.send({ type: "live", sessionID: session.id, enabled: true, directory: DIRECTORY });
   await until(() => h.opencode.prompts.some((p) => p.body.noReply), { label: "seeded" });
 
@@ -232,7 +232,7 @@ test("beat and voice prompts carry live running tools and subagents so streamer 
   t.after(() => h.cleanup());
   const session = h.opencode.addSession({ id: "ses_sync", directory: DIRECTORY });
   const child = h.opencode.addSession({ id: "ses_sync_sub", parentID: session.id, agent: "explore", title: "Scan 4A", directory: DIRECTORY });
-  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: 5, visible: true });
+  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: PROTOCOL_VERSION, visible: true });
   h.send({ type: "live", sessionID: session.id, enabled: true, directory: DIRECTORY });
   await until(() => h.opencode.prompts.some((p) => p.body.noReply), { label: "seeded" });
 
@@ -270,7 +270,7 @@ test("long busy turn triggers periodic [PROGRESS] check-in with live state", asy
   const h = await setup({ beats: { windowMs: 5000, progressIntervalMs: 120 } });
   t.after(() => h.cleanup());
   const session = h.opencode.addSession({ id: "ses_prog", directory: DIRECTORY });
-  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: 5, visible: true });
+  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: PROTOCOL_VERSION, visible: true });
   h.send({ type: "live", sessionID: session.id, enabled: true, directory: DIRECTORY });
   await until(() => h.opencode.prompts.some((p) => p.body.noReply), { label: "seeded" });
 
@@ -295,7 +295,7 @@ test("hydrate keeps current session agent instead of reverting to old message hi
     parts: [{ id: "p_old", sessionID: session.id, messageID: "m_old", type: "text", text: "Old answer" }],
   });
 
-  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: 5, visible: true });
+  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: PROTOCOL_VERSION, visible: true });
   h.send({ type: "live", sessionID: session.id, enabled: true, directory: DIRECTORY });
   await until(() => h.opencode.prompts.some((p) => p.body.noReply), { label: "initial seed" });
 
@@ -323,7 +323,7 @@ test("switching to build agent syncs both main session and streamer instead of f
   const h = await setup();
   t.after(() => h.cleanup());
   const session = h.opencode.addSession({ id: "ses_build", directory: DIRECTORY, agent: "Colab" });
-  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: 5, visible: true });
+  h.send({ type: "attach", sessionID: session.id, directory: DIRECTORY, protocol: PROTOCOL_VERSION, visible: true });
   h.send({ type: "live", sessionID: session.id, enabled: true, directory: DIRECTORY });
   await until(() => h.opencode.prompts.some((p) => p.body.noReply), { label: "seeded" });
 

@@ -17,6 +17,7 @@ export type UiCallbacks = {
   onCancelInject: (injectId: string) => void;
   onStop: () => void;
   onToggleDigest: () => void;
+  onToggleNoDelegate: () => void;
   onCycleLang: () => void;
   onToggleSttMode: () => void;
 };
@@ -26,6 +27,10 @@ export type UiState = {
   connected: boolean;
   muted: boolean;
   digest: boolean;
+  /** True when delegation is cancelled: streamer answers from context only. */
+  noDelegate: boolean;
+  /** True until the daemon supplies the authoritative per-session value. */
+  noDelegatePending?: boolean;
   state: LiveState;
   serverVoice: boolean;
   serverEars: boolean;
@@ -99,6 +104,7 @@ export class Cockpit {
     connected: false,
     muted: false,
     digest: false,
+    noDelegate: false,
     state: "idle",
     serverVoice: false,
     serverEars: false,
@@ -343,6 +349,7 @@ export class Cockpit {
           <button type="button" class="ows-chip ows-chip-stt" data-act="stt" title="Speech-to-text engine">stt:hex</button>
           <button type="button" class="ows-chip ows-chip-lang" data-act="lang" title="Listening language">auto</button>
           <button type="button" class="ows-chip" data-act="digest" title="Toggle summary or full answer">summary</button>
+          <button type="button" class="ows-chip" data-act="no-delegate" title="Cancel delegation: answer from context only">no-delegate</button>
           <button type="button" class="ows-chip ows-chip-stop" data-act="stop" title="Stop the voice">stop</button>
           <button type="button" class="ows-chip" data-act="clear" title="Clear streamer history">clear</button>
         </div>
@@ -368,6 +375,9 @@ export class Cockpit {
       else if (action === "mute") this.callbacks.onToggleMute();
       else if (action === "mic") this.callbacks.onToggleMic();
       else if (action === "digest") this.callbacks.onToggleDigest();
+      else if (action === "no-delegate") {
+        if (!this.state.noDelegatePending) this.callbacks.onToggleNoDelegate();
+      }
       else if (action === "lang") this.callbacks.onCycleLang();
       else if (action === "stt") this.callbacks.onToggleSttMode();
       else if (action === "clear") this.clearFeed();
@@ -475,6 +485,21 @@ export class Cockpit {
       }
       const digestChip = this.strip?.querySelector<HTMLElement>('[data-act="digest"]');
       digestChip?.classList.toggle("is-on", digest);
+      const noDelegateChip = this.strip?.querySelector<HTMLButtonElement>('[data-act="no-delegate"]');
+      if (noDelegateChip) {
+        const pending = Boolean(this.state.noDelegatePending);
+        const off = this.state.noDelegate;
+        noDelegateChip.classList.toggle("is-on", !pending && off);
+        noDelegateChip.classList.toggle("is-pending", pending);
+        setAttr(noDelegateChip, "aria-pressed", String(!pending && off));
+        setAttr(noDelegateChip, "aria-disabled", String(pending));
+        setText(noDelegateChip, pending ? "…" : off ? "context-only" : "delegate");
+        setAttr(
+          noDelegateChip,
+          "title",
+          pending ? "Waiting for session state" : off ? "Delegation cancelled: click to re-enable" : "Cancel delegation: answer from context only",
+        );
+      }
       const langChip = this.strip?.querySelector<HTMLElement>('[data-act="lang"]');
       if (langChip) {
         const lang = this.state.lang;
@@ -940,8 +965,9 @@ function injectStyle() {
     .ows-chip-stt { order: 3; }
     .ows-chip-lang { order: 4; }
     [data-act="digest"] { order: 5; }
-    [data-act="stop"] { order: 6; }
-    [data-act="clear"] { order: 7; }
+    [data-act="no-delegate"] { order: 6; }
+    [data-act="stop"] { order: 7; }
+    [data-act="clear"] { order: 8; }
     .ows-chip-expand { flex: 0 0 auto; }
     .ows-chip { font: inherit; font-size: 11px; padding: 2px 7px; border-radius: 7px; cursor: pointer;
       background: var(--v2-background-bg-layer-02, transparent); color: var(--v2-text-text-muted, inherit);
@@ -952,6 +978,7 @@ function injectStyle() {
     .ows-chip-stop:hover { border-color: rgba(220,38,38,.55); color: #dc2626; }
     .ows-chip-lang, .ows-chip-stt { font-family: var(--font-family-mono, ui-monospace, monospace); letter-spacing: .03em; }
     .ows-chip-cancel { border-color: rgba(220,38,38,.45); }
+    .ows-chip[aria-disabled="true"] { opacity: .55; cursor: default; }
 
     @media (pointer: coarse), (max-width: 640px) {
       .ows-strip { left: 8px; right: 8px; transform: translateY(140%); width: auto; max-width: none; }

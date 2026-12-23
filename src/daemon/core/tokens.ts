@@ -33,7 +33,7 @@ export type Decision =
 
 export const SPEAKABLE_TAGS = new Set(["say", "reply", "clarify"]);
 
-const CONTROL_ACTIONS = new Set<ControlAction>(["mute", "unmute", "stop", "repeat", "slower", "faster", "digest", "full"]);
+const CONTROL_ACTIONS = new Set<ControlAction>(["mute", "unmute", "stop", "repeat", "slower", "faster", "digest", "full", "no_delegate", "delegate"]);
 const PERMISSION_ANSWERS = new Set<PermissionReply>(["once", "always", "reject"]);
 
 const TAG_RE = /<\s*(\/?)\s*([a-zA-Z]+)((?:\s+[a-zA-Z_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))*)\s*(\/?)\s*>/g;

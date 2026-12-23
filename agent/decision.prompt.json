@@ -18,7 +18,7 @@
     },
     "fromContext": {
       "type": "noul",
-      "instructions": "Is the user asking to present, summarize, zoom in on, explain, or discuss results or topics already found or displayed on screen, rather than asking to write code or launch a brand new external action?"
+      "instructions": "Is the user asking to present, summarize, zoom in on, explain, or discuss results or topics already found or displayed on screen, including questions about shell commands, their outputs, or file edits already made since their last prompt, rather than asking to write code or launch a brand new external action?"
     }
   },
   "beat": {
