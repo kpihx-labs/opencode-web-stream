@@ -19,6 +19,7 @@ export class FakeOpencode {
     this.permissionReplies = [];
     this.questionReplies = [];
     this.summarizes = [];
+    this.requests = [];
     /** sessionID -> reply text, or a function of the prompt body. */
     this.streamerReplies = new Map();
     /** Default reply when no per-session reply is registered. */
@@ -102,6 +103,7 @@ export class FakeOpencode {
   handle(req, res) {
     const url = new URL(req.url, "http://localhost");
     const path = url.pathname;
+    this.requests.push({ method: req.method, path });
     if (path === "/global/event") {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
       res.write(`data: ${JSON.stringify({ payload: { id: "e0", type: "server.connected", properties: {} } })}\n\n`);

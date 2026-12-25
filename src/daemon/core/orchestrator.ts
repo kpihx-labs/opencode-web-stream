@@ -330,7 +330,7 @@ export class Orchestrator {
       s = this.ensureSession(sessionID, directory);
     }
     if (enabled === s.live) {
-      if (enabled && (meta?.agent || meta?.model || meta?.modelLabel)) void this.syncClientMeta(s, meta, { pushToServer: true });
+      if (enabled && (meta?.agent || meta?.model || meta?.modelLabel)) void this.syncClientMeta(s, meta);
       return this.snapshot(sessionID);
     }
     s.live = enabled;
@@ -343,7 +343,7 @@ export class Orchestrator {
         return undefined;
       }
       if (meta?.agent || meta?.model || meta?.modelLabel) {
-        await this.syncClientMeta(s, meta, { pushToServer: true });
+        await this.syncClientMeta(s, meta);
       }
       this.setPhase(s, s.status === "busy" ? "thinking" : "listening");
       if (s.status === "busy") this.syncProgressTimer(s);
@@ -1719,7 +1719,7 @@ export class Orchestrator {
       this.adoptVirtualStreamer(sessionID, s.directory);
     }
     if (opts.agent || opts.model || opts.modelLabel) {
-      await this.syncClientMeta(s, { agent: opts.agent, model: opts.model, modelLabel: opts.modelLabel }, { pushToServer: true });
+      await this.syncClientMeta(s, { agent: opts.agent, model: opts.model, modelLabel: opts.modelLabel });
     }
     if (!s.streamer) {
       await this.startStreamer(s);
@@ -2122,7 +2122,7 @@ export class Orchestrator {
     if (prefs.lang !== undefined) this.setLanguage(s, prefs.lang);
     this.registry.setPrefs(sessionID, { digest: prefs.digest, muted: prefs.muted, noDelegate: prefs.noDelegate });
     if (prefs.agent || prefs.model || prefs.modelLabel) {
-      void this.syncClientMeta(s, { agent: prefs.agent, model: prefs.model, modelLabel: prefs.modelLabel }, { pushToServer: true });
+      void this.syncClientMeta(s, { agent: prefs.agent, model: prefs.model, modelLabel: prefs.modelLabel });
     }
   }
 
@@ -2157,7 +2157,6 @@ export class Orchestrator {
   private async syncClientMeta(
     s: Session,
     meta: { agent?: string; model?: { providerID: string; modelID: string }; modelLabel?: string },
-    opts: { pushToServer?: boolean } = {},
   ) {
     const prevAgent = s.agent;
     const prevModelKey = s.model?.providerID ? `${s.model.providerID}/${s.model.modelID}` : "";
@@ -2171,9 +2170,20 @@ export class Orchestrator {
           ? await this.resolveModelLabel(meta.modelLabel, s.directory)
           : undefined;
 
-    if (meta.agent && meta.agent !== s.agent) {
-      s.agent = meta.agent;
-      agentChanged = true;
+    // Only accept an agent id present in the canonical /api/agent catalog;
+    // never push a DOM-scraped label back onto the real server session.
+    if (meta.agent) {
+      await this.ensureAgentDescriptions(s.directory);
+      const lower = meta.agent.toLowerCase();
+      // With a catalog, require an exact canonical match. Without one (v1 mode),
+      // accept only lowercase built-in-shaped ids, never display names like "Build".
+      const canonical = this.agentCatalogCache.length
+        ? this.agentCatalogCache.find((a) => a.id.toLowerCase() === lower || a.name?.toLowerCase() === lower)?.id
+        : (/^[a-z][a-z0-9-]*$/.test(meta.agent) ? meta.agent : undefined);
+      if (canonical && canonical !== s.agent) {
+        s.agent = canonical;
+        agentChanged = true;
+      }
     }
     if (resolvedModel?.providerID && resolvedModel?.modelID) {
       const nextKey = `${resolvedModel.providerID}/${resolvedModel.modelID}`;
@@ -2187,20 +2197,11 @@ export class Orchestrator {
       const modelKey = s.model?.providerID ? `${s.model.providerID}/${s.model.modelID}` : undefined;
       s.ledger.setMeta({ agent: s.agent, modelKey, directory: s.directory });
     }
-    if (opts.pushToServer) {
-      if (agentChanged && s.agent) {
-        await this.client.setSessionAgent(s.id, s.directory, s.agent).catch(() => undefined);
-      }
-      if (modelChanged && s.model) {
-        await this.client.setSessionModel(s.id, s.directory, s.model).catch(() => undefined);
-      }
-    }
     if (modelChanged && s.model) {
       await s.streamer?.syncMainModel(s.model);
     }
     if (agentChanged && s.agent !== prevAgent && s.live && s.streamer) {
       this.log.info("synced agent from cockpit UI", { sessionID: s.id, from: prevAgent || "(default)", to: s.agent });
-      await this.ensureAgentDescriptions(s.directory);
       await this.reseed(s);
     }
   }

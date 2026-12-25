@@ -225,6 +225,30 @@ test("a refused live re-arms once the directory arrives, then the streamer decid
   assert.equal(h.of("navigate").length, 0);
 });
 
+test("press Live on a build session never calls the server agent-switch route", async (t) => {
+  const h = await harness();
+  t.after(() => h.cleanup());
+  const session = h.opencode.addSession({ id: "ses_build", directory: DIRECTORY, agent: "build" });
+  h.send({
+    type: "live",
+    sessionID: session.id,
+    enabled: true,
+    directory: DIRECTORY,
+    agent: "Build",
+    modelLabel: "Hy4 flash",
+  });
+  await until(() => h.daemon.orchestrator.sessions.get(session.id)?.live === true, { label: "live on" });
+  // Let any async meta sync settle before asserting on HTTP traffic.
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.equal(
+    h.opencode.requests.filter((r) => r.method === "POST" && /\/agent$/.test(r.path)).length,
+    0,
+    "the cockpit must never overwrite the server session agent from a DOM label"
+  );
+  assert.equal(h.opencode.sessions.get(session.id).agent, "build", "the session stays on its canonical build agent");
+});
+
 test("once a real session exists, a committed action follows the server route only", async (t) => {
   const h = await harness();
   t.after(() => h.cleanup());
