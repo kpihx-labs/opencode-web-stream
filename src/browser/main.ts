@@ -45,6 +45,36 @@ function canonicalAgentId(label: string, agents: Array<{ id: string; name?: stri
   return agents.find((a) => a.id.toLowerCase() === label.toLowerCase() || a.name?.toLowerCase() === label.toLowerCase())?.id ?? label;
 }
 
+/** Canonicalize the agent keys Rune Web persists in its model-selection store. */
+function normalizeModelSelection(agents: Array<{ id: string; name?: string }>): void {
+  const key = "opencode.global.dat:rune.model-selection";
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return;
+    const store = JSON.parse(raw) as Record<string, { agent?: string; choices?: Record<string, unknown> }>;
+    let changed = false;
+    for (const entry of Object.values(store)) {
+      if (typeof entry.agent === "string") {
+        const canonical = canonicalAgentId(entry.agent, agents);
+        if (canonical !== entry.agent) { entry.agent = canonical; changed = true; }
+      }
+      if (entry.choices) {
+        for (const k of Object.keys(entry.choices)) {
+          const canonical = canonicalAgentId(k, agents);
+          if (canonical !== k) {
+            entry.choices[canonical] = entry.choices[k];
+            delete entry.choices[k];
+            changed = true;
+          }
+        }
+      }
+    }
+    if (changed) localStorage.setItem(key, JSON.stringify(store));
+  } catch {
+    // ignore storage parse failures
+  }
+}
+
 /** A barge-in with no words behind it: resume rather than sit in silence. */
 const FALSE_BARGE_IN_MS = 2200;
 
@@ -919,6 +949,7 @@ class CockpitApp {
         const agents = msg.status.agents;
         if (agents && (agents.length !== canonicalAgents.length || agents.some((a, i) => a.id !== canonicalAgents[i]?.id))) {
           canonicalAgents = agents;
+          normalizeModelSelection(agents);
           this.syncMeta(true);
         }
         this.serverVoice = msg.status.tts.ready;
@@ -1374,6 +1405,7 @@ export function resolveUiMeta(
   let model: { providerID: string; modelID: string } | undefined;
   let modelLabel: string | undefined;
   let domAgent: string | undefined;
+  const agents = typeof canonicalAgents === "undefined" ? [] : canonicalAgents;
 
   try {
     if (typeof document !== "undefined") {
@@ -1389,7 +1421,6 @@ export function resolveUiMeta(
       // Inlined (not a helper call): this function is extracted standalone by
       // the unit tests, so it cannot rely on an outer symbol.
       const parsed = agentText.replace(/^choose agent\s*:\s*/i, "").trim();
-      const agents = typeof canonicalAgents === "undefined" ? [] : canonicalAgents;
       const label = parsed.split(/[\s·,]+/)[0];
       domAgent = !parsed || /^choose agent$/i.test(parsed)
         ? undefined
@@ -1426,7 +1457,10 @@ export function resolveUiMeta(
       if (!sessions) continue;
       const entry = (sessionID && sessions[sessionID]) || (!sessionID && (sessions.new || sessions.default)) || undefined;
       if (!entry) continue;
-      if (typeof entry.agent === "string" && entry.agent.trim()) agent = entry.agent.trim();
+      if (typeof entry.agent === "string" && entry.agent.trim()) {
+        const label = entry.agent.trim();
+        agent = agents.find((a) => a.id.toLowerCase() === label.toLowerCase() || a.name?.toLowerCase() === label.toLowerCase())?.id ?? label;
+      }
       const activeAgent = agent || domAgent;
       const chosen = entry.choice?.providerID && entry.choice?.modelID ? entry.choice : activeAgent ? entry.choices?.[activeAgent] : undefined;
       if (chosen?.providerID && chosen?.modelID) {
