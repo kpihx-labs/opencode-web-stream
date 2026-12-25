@@ -1380,12 +1380,13 @@ function decodeBase64(value: string): string {
  * button. Return the part after the colon so the daemon gets a real agent id,
  * not a mock identity. A bare id ("build") passes through unchanged.
  */
-export function parseAgentLabel(text: string): string | undefined {
+export function parseAgentLabel(text: string, agents?: Array<{ id: string; name?: string }>): string | undefined {
+  const catalog = agents ?? (typeof canonicalAgents === "undefined" ? [] : canonicalAgents);
   const value = text.replace(/^choose agent\s*:\s*/i, "").trim();
-  if (!value || /^choose agent$/i.test(value)) return undefined;
+  if (!value || /^choose agent$/i.test(value) || !catalog.length) return undefined;
   const name = value.split(/[\s·,]+/)[0];
-  // Canonical ids come from /api/agent, not from lowercasing the display label.
-  return canonicalAgentId(name, canonicalAgents);
+  // Canonical ids come from /api/agent; never emit an unverified label.
+  return catalog.find((a) => a.id.toLowerCase() === name.toLowerCase() || a.name?.toLowerCase() === name.toLowerCase())?.id;
 }
 
 /**
@@ -1424,7 +1425,7 @@ export function resolveUiMeta(
       const label = parsed.split(/[\s·,]+/)[0];
       domAgent = !parsed || /^choose agent$/i.test(parsed)
         ? undefined
-        : agents.find((a) => a.id.toLowerCase() === label.toLowerCase() || a.name?.toLowerCase() === label.toLowerCase())?.id ?? label;
+        : agents.find((a) => a.id.toLowerCase() === label.toLowerCase() || a.name?.toLowerCase() === label.toLowerCase())?.id;
       const domModel = document.querySelector<HTMLElement>('button[data-action="composer-model"]')?.textContent?.trim();
       if (domModel) modelLabel = domModel;
     }
@@ -1457,9 +1458,9 @@ export function resolveUiMeta(
       if (!sessions) continue;
       const entry = (sessionID && sessions[sessionID]) || (!sessionID && (sessions.new || sessions.default)) || undefined;
       if (!entry) continue;
-      if (typeof entry.agent === "string" && entry.agent.trim()) {
+      if (typeof entry.agent === "string" && entry.agent.trim() && agents.length) {
         const label = entry.agent.trim();
-        agent = agents.find((a) => a.id.toLowerCase() === label.toLowerCase() || a.name?.toLowerCase() === label.toLowerCase())?.id ?? label;
+        agent = agents.find((a) => a.id.toLowerCase() === label.toLowerCase() || a.name?.toLowerCase() === label.toLowerCase())?.id;
       }
       const activeAgent = agent || domAgent;
       const chosen = entry.choice?.providerID && entry.choice?.modelID ? entry.choice : activeAgent ? entry.choices?.[activeAgent] : undefined;

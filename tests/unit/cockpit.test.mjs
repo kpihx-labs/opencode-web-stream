@@ -229,7 +229,7 @@ test("pause/resume guards against deadlocks and duplicate je dis rows", () => {
 });
 
 test("resolveUiMeta reads OpenCode Web V2 workspace:model-selection and DOM composer buttons including build on /new-session", () => {
-  const resolveUiMeta = extract("resolveUiMeta");
+  const resolveUiMeta = extract("resolveUiMeta", 'const canonicalAgents = [{ id: "build", name: "Build" }];');
   const key = "opencode.workspace.-var-tmp.19albml.dat:workspace:model-selection";
   const val = JSON.stringify({
     session: {
@@ -266,6 +266,50 @@ test("resolveUiMeta reads OpenCode Web V2 workspace:model-selection and DOM comp
   } finally {
     delete globalThis.localStorage;
     delete globalThis.document;
+  }
+});
+
+test("agent labels are fail-closed: no canonical catalog means no agent is emitted", () => {
+  const parseAgentLabel = extract("parseAgentLabel");
+  assert.equal(parseAgentLabel("Choose agent: Build"), undefined);
+  assert.equal(parseAgentLabel("Choose agent: Pure"), undefined);
+
+  const resolveUiMeta = extract("resolveUiMeta");
+  globalThis.document = {
+    querySelector(sel) {
+      if (sel === 'button[aria-label="Choose agent"]') return { textContent: "Choose agent: Build" };
+      return null;
+    },
+  };
+  globalThis.localStorage = { length: 0, key: () => null, getItem: () => null };
+  try {
+    assert.equal(resolveUiMeta("ses_x", "/var/tmp").agent, undefined);
+  } finally {
+    delete globalThis.document;
+    delete globalThis.localStorage;
+  }
+});
+
+test("agent labels resolve case-insensitively against the canonical /api/agent catalog", () => {
+  const catalog = 'const canonicalAgents = [{ id: "build", name: "Build" }, { id: "Pure", name: "Pure" }];';
+  const parseAgentLabel = extract("parseAgentLabel", catalog);
+  assert.equal(parseAgentLabel("Choose agent: Build"), "build");
+  assert.equal(parseAgentLabel("Choose agent: Pure"), "Pure");
+  assert.equal(parseAgentLabel("Choose agent: Ghost"), undefined);
+
+  const resolveUiMeta = extract("resolveUiMeta", catalog);
+  globalThis.document = {
+    querySelector(sel) {
+      if (sel === 'button[aria-label="Choose agent"]') return { textContent: "Choose agent: Build" };
+      return null;
+    },
+  };
+  globalThis.localStorage = { length: 0, key: () => null, getItem: () => null };
+  try {
+    assert.equal(resolveUiMeta("ses_x", "/var/tmp").agent, "build");
+  } finally {
+    delete globalThis.document;
+    delete globalThis.localStorage;
   }
 });
 
