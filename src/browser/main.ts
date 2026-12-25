@@ -34,6 +34,8 @@ const VOICE_PLUGIN_SELECT = "select.opencode-web-voice-plugin-lang-select";
 const LIVE_KEY = "opencodeWebStream.live";
 const MUTE_KEY = "opencodeWebStream.muted";
 const MIC_KEY = "opencodeWebStream.mic";
+const RATE_KEY = "opencodeWebStream.rate";
+const RATE_STEPS = [1, 1.25, 1.5, 1.75, 2, 0.85];
 const NO_DELEGATE_KEY = "opencodeWebStream.noDelegate";
 /** A barge-in with no words behind it: resume rather than sit in silence. */
 const FALSE_BARGE_IN_MS = 2200;
@@ -92,6 +94,7 @@ class CockpitApp {
   private live = false;
   private muted = readFlag(MUTE_KEY, false);
   private micEnabled = readFlag(MIC_KEY, true);
+  private rate = readRate();
   private digest = true;
   private noDelegate = readFlag(NO_DELEGATE_KEY, false);
   private serverEars = false;
@@ -144,10 +147,11 @@ class CockpitApp {
       },
       onCycleLang: () => this.cycleLanguage(),
       onToggleSttMode: () => this.toggleSttMode(),
+      onCycleRate: () => this.cycleRate(),
     });
 
     this.player = new VoicePlayer(
-      { serverAvailable: () => this.serverVoice, lang: this.recognizerLang() },
+      { serverAvailable: () => this.serverVoice, lang: this.recognizerLang(), rate: this.rate },
       {
         onStart: (utterance, resumed) => {
           this.speakingUtterance = utterance.id;
@@ -195,7 +199,7 @@ class CockpitApp {
     this.sessionCandidate = this.sessionID;
     this.ui.mount();
     this.updateSessionBadge();
-    this.ui.update({ muted: this.muted, micEnabled: this.micEnabled, digest: this.digest, noDelegate: this.noDelegate, noDelegatePending: true, state: "idle", lang: this.lang, sttMode: this.sttMode, sttAvailable: this.sttAvailable });
+    this.ui.update({ muted: this.muted, micEnabled: this.micEnabled, digest: this.digest, noDelegate: this.noDelegate, noDelegatePending: true, state: "idle", lang: this.lang, rate: this.rate, sttMode: this.sttMode, sttAvailable: this.sttAvailable });
     this.refreshDirState();
     this.link.open();
     void this.refreshStatus();
@@ -405,9 +409,28 @@ class CockpitApp {
     this.ui.update({ serverEars: this.serverEars, sttEngine: this.sttEngine, sttMode: this.sttMode, sttAvailable: this.sttAvailable });
     if (!this.live || prevEars === this.serverEars) return;
     log.info(this.serverEars ? "switched to local server STT" : "switched to browser STT", { engine: this.sttEngine, mode: this.sttMode });
-    if (!this.recognizer && BrowserRecognizer.supported) {
-      void this.startBrowserRecognition();
+    if (!this.serverEars) {
+      // Release getUserMedia AudioWorklet so Web Speech API has exclusive mic access on Android/Linux.
+      const prevMic = this.mic;
+      this.mic = undefined;
+      void (prevMic?.stop().catch(() => undefined) ?? Promise.resolve()).then(() => {
+        if (!this.live || this.serverEars) return;
+        this.recognizer?.stop();
+        this.recognizer = undefined;
+        if (BrowserRecognizer.supported) this.startBrowserRecognitionSync();
+      });
+    } else if (!this.mic) {
+      void this.startServerMic(this.listenEpoch);
     }
+  }
+
+  private cycleRate() {
+    const idx = RATE_STEPS.findIndex((r) => Math.abs(r - this.rate) < 0.01);
+    this.rate = RATE_STEPS[(idx + 1) % RATE_STEPS.length] ?? 1;
+    writeString(RATE_KEY, String(this.rate));
+    this.player.setRate(this.rate);
+    this.ui.update({ rate: this.rate });
+    log.info("speech rate changed", { rate: this.rate });
   }
 
   private toggleSttMode() {
@@ -530,14 +553,15 @@ class CockpitApp {
     this.ui.update({ muted: this.muted });
   }
 
-  private async startListening(epoch = this.listenEpoch) {
-    const statusPromise = this.refreshStatus();
+  private async startServerMic(epoch = this.listenEpoch) {
     if (this.mic) {
       const prev = this.mic;
       this.mic = undefined;
       await prev.stop().catch(() => undefined);
     }
+    if (epoch !== this.listenEpoch || !this.live || !this.serverEars) return;
     const reference = await this.player.unlock();
+    if (epoch !== this.listenEpoch || !this.live || !this.serverEars) return;
     this.mic = new Microphone(
       { referenceStream: reference },
       {
@@ -560,22 +584,48 @@ class CockpitApp {
         },
       },
     );
-    const micStart = this.mic.start().catch(() => {
+    await this.mic.start().catch(() => {
       this.mic = undefined;
     });
-    // Start browser recognition in parallel: authoritative in `stt:web` mode,
-    // and live real-time subtitle preview in `stt:hex` mode while Hex finalizes.
+  }
+
+  private async startListening(epoch = this.listenEpoch) {
+    await this.refreshStatus();
+    if (epoch !== this.listenEpoch || !this.live) return;
+    if (this.serverEars) {
+      await this.startServerMic(epoch);
+      if (epoch !== this.listenEpoch || !this.live) return;
+      // Start browser recognition in parallel for live interim preview on desktop while Hex finalizes.
+      if (BrowserRecognizer.supported) {
+        this.startBrowserRecognitionSync();
+        log.info("using daemon transcription + browser live interim", {
+          lang: this.recognizerLang(),
+          biasing: this.recognizer?.supportsBiasing,
+          onDevice: this.recognizer?.supportsOnDevice,
+        });
+      } else {
+        log.info("using daemon transcription");
+      }
+      return;
+    }
+    // Browser STT mode (e.g. headless server without Hex, or stt:web):
+    // NEVER open getUserMedia alongside SpeechRecognition — Android Chrome & PipeWire
+    // lock the mic exclusively to getUserMedia, starving webkitSpeechRecognition of audio.
+    if (this.mic) {
+      const prev = this.mic;
+      this.mic = undefined;
+      await prev.stop().catch(() => undefined);
+    }
     if (BrowserRecognizer.supported) {
       this.startBrowserRecognitionSync();
-      log.info(this.serverEars ? "using daemon transcription + browser live interim" : "using browser recognition", {
+      log.info("using browser recognition (exclusive mic)", {
         lang: this.recognizerLang(),
         biasing: this.recognizer?.supportsBiasing,
         onDevice: this.recognizer?.supportsOnDevice,
       });
     } else {
-      log.info("using daemon transcription");
+      log.warn("no server STT and browser SpeechRecognition unsupported");
     }
-    await Promise.all([statusPromise, micStart]);
   }
 
   private async stopListening() {
@@ -763,14 +813,29 @@ class CockpitApp {
       document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Text input"]:not([inert])') ??
       document.querySelector<HTMLTextAreaElement>("[data-rune-a11y] textarea:not([inert])") ??
       document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Prompt"], textarea[aria-label="Text input"]');
+    const activatePrompt = () => {
+      // Mobile Rune Web mounts an a11y `<div role="textbox" aria-label="Prompt">`
+      // before activating the hidden textarea (which starts inert as "Text input").
+      const textbox =
+        document.querySelector<HTMLElement>('[role="textbox"][aria-label="Prompt"]') ??
+        document.querySelector<HTMLElement>('[data-rune-a11y] [role="textbox"]');
+      if (textbox) {
+        textbox.click();
+        textbox.focus?.();
+        return;
+      }
+      const promptBtn = [...document.querySelectorAll<HTMLButtonElement>('[data-rune-a11y] button')].find(
+        (b) => (b.getAttribute("aria-label") || b.textContent || "").trim().toLowerCase() === "prompt",
+      );
+      if (promptBtn) promptBtn.click();
+      else document.getElementById("composer")?.click();
+    };
     try {
       const a11yButtons = () => [...document.querySelectorAll<HTMLButtonElement>('[data-rune-a11y] button')];
       let ta = findPromptTextarea();
-      if (!ta || document.activeElement !== ta) {
-        const promptBtn = a11yButtons().find((b) => (b.getAttribute("aria-label") || b.textContent || "").trim().toLowerCase() === "prompt");
-        if (promptBtn) promptBtn.click();
-        else document.getElementById("composer")?.click();
-        await sleep(80);
+      if (!ta || ta.hasAttribute("inert") || document.activeElement !== ta) {
+        activatePrompt();
+        await sleep(120);
         ta = findPromptTextarea();
       }
       if (!ta) {
@@ -778,21 +843,25 @@ class CockpitApp {
         return false;
       }
       let accepted = false;
-      for (let pasteAttempt = 0; pasteAttempt < 4; pasteAttempt++) {
+      for (let pasteAttempt = 0; pasteAttempt < 5; pasteAttempt++) {
         ta = findPromptTextarea() ?? ta;
+        if (ta.hasAttribute("inert")) {
+          activatePrompt();
+          await sleep(100);
+          ta = findPromptTextarea() ?? ta;
+        }
         ta.removeAttribute("inert");
         ta.style.pointerEvents = "auto";
         ta.focus();
-        await sleep(pasteAttempt === 0 ? 40 : 70);
+        await sleep(pasteAttempt === 0 ? 50 : 90);
         ta.dispatchEvent(new KeyboardEvent("keydown", { key: "a", code: "KeyA", ctrlKey: true, bubbles: true, cancelable: true }));
         const dt = new DataTransfer();
         dt.setData("text/plain", text);
         const pasteEv = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
         accepted = !ta.dispatchEvent(pasteEv);
         if (accepted) break;
-        const promptBtn = a11yButtons().find((b) => (b.getAttribute("aria-label") || b.textContent || "").trim().toLowerCase() === "prompt");
-        if (promptBtn) promptBtn.click();
-        else document.getElementById("composer")?.click();
+        activatePrompt();
+        await sleep(100);
       }
       if (!accepted) {
         log.warn("in-page inject: Rune did not accept paste event", { chars: text.length });
@@ -803,7 +872,8 @@ class CockpitApp {
       for (let attempt = 0; attempt < 3; attempt++) {
         for (let i = 0; i < 15; i++) {
           const sendBtn = a11yButtons().find((b) => (b.getAttribute("aria-label") || b.textContent || "").trim().toLowerCase() === "send");
-          if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true") {
+          const ready = sendBtn && !sendBtn.disabled && (sendBtn.getAttribute("aria-disabled") !== "true" || i >= 8);
+          if (ready) {
             sendBtn.click();
             await sleep(450);
             if (location.href.includes("session=") || !ta.value.trim()) {
@@ -1366,6 +1436,11 @@ function readFlag(key: string, fallback: boolean): boolean {
   } catch {
     return fallback;
   }
+}
+
+function readRate(): number {
+  const raw = Number(readString(RATE_KEY, "1"));
+  return Number.isFinite(raw) && raw >= 0.6 && raw <= 2 ? raw : 1;
 }
 
 function writeFlag(key: string, value: boolean) {

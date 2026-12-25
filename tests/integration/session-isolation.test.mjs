@@ -171,11 +171,17 @@ test("Registry.bind enforces strict 1-to-1 streamerID ownership", () => {
 });
 
 test("browser bundle fixes Rune inject_composer (PC + phone) and hydrates per-session history on switch", () => {
-  // Must target Rune's real non-inert Prompt textarea, not only the old inert Text input stub.
+  // Must target Rune's real non-inert Prompt textarea AND mobile [role="textbox"][aria-label="Prompt"] activation.
   assert.match(bundle, /textarea\[aria-label="Prompt"\]:not\(\[inert\]\)/);
+  assert.match(bundle, /\[role="textbox"\]\[aria-label="Prompt"\]/);
   // Must verify ClipboardEvent paste acceptance before submitting via Send / Enter.
   assert.match(bundle, /new ClipboardEvent\("paste"/);
   assert.match(bundle, /accepted = !ta\.dispatchEvent\(pasteEv\)/);
+  // Browser STT mode must never open getUserMedia alongside SpeechRecognition (exclusive mic on Android/Linux).
+  assert.match(bundle, /using browser recognition \(exclusive mic\)/);
+  // Speech playback speed chip present and uniform (no is-on).
+  assert.match(bundle, /data-act="rate"/);
+  assert.match(bundle, /cycleRate\(\)/);
   // Must load persisted per-session history from daemon (never wipe permanent history) and stop audio immediately on switch.
   assert.match(bundle, /case "history":/);
   assert.match(bundle, /loadHistory\(/);

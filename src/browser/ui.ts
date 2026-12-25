@@ -20,6 +20,7 @@ export type UiCallbacks = {
   onToggleNoDelegate: () => void;
   onCycleLang: () => void;
   onToggleSttMode: () => void;
+  onCycleRate: () => void;
 };
 
 export type UiState = {
@@ -43,6 +44,8 @@ export type UiState = {
   micEnabled: boolean;
   /** "fr-FR", "en-US" or "auto": what the recognizer is asked to hear. */
   lang: string;
+  /** TTS playback speed multiplier (e.g. 0.85, 1, 1.25, 1.5, 1.75, 2). */
+  rate: number;
   /** True when live cannot start server-side: new session, no known directory. */
   noDir: boolean;
   /** Short id of the session the cockpit is following (mismatch detection). */
@@ -108,6 +111,7 @@ export class Cockpit {
     sttAvailable: true,
     micEnabled: true,
     lang: "auto",
+    rate: 1,
     noDir: false,
   };
 
@@ -285,6 +289,7 @@ export class Cockpit {
           <button type="button" class="ows-chip ows-chip-mic" data-act="mic" title="Enable or disable the stream microphone">${MIC_ON_SVG}</button>
           <button type="button" class="ows-chip ows-chip-stt" data-act="stt" title="Speech-to-text engine">stt:hex</button>
           <button type="button" class="ows-chip ows-chip-lang" data-act="lang" title="Listening language">auto</button>
+          <button type="button" class="ows-chip ows-chip-rate" data-act="rate" title="Speech playback speed">1×</button>
           <button type="button" class="ows-chip" data-act="digest" title="Toggle summary or full answer">summary</button>
           <button type="button" class="ows-chip" data-act="no-delegate" title="Cancel delegation: answer from context only">no-delegate</button>
           <button type="button" class="ows-chip ows-chip-stop" data-act="stop" title="Stop the voice">stop</button>
@@ -317,6 +322,7 @@ export class Cockpit {
       }
       else if (action === "lang") this.callbacks.onCycleLang();
       else if (action === "stt") this.callbacks.onToggleSttMode();
+      else if (action === "rate") this.callbacks.onCycleRate();
       else if (action === "clear") this.clearFeed();
       else if (action === "collapse") this.toggleCollapsed();
     });
@@ -450,6 +456,14 @@ export class Cockpit {
         setText(langChip, lang === "auto" ? "auto" : lang.split(/[-_]/)[0]);
         setAttr(langChip, "title", lang === "auto" ? "Listening language: automatic (click to fix)" : `Listening language: ${lang} (click to change)`);
         langChip.classList.remove("is-on");
+      }
+      const rateChip = this.strip?.querySelector<HTMLElement>('[data-act="rate"]');
+      if (rateChip) {
+        const rate = this.state.rate || 1;
+        const label = `${Number.isInteger(rate) ? rate : Number(rate.toFixed(2))}×`;
+        setText(rateChip, label);
+        setAttr(rateChip, "title", `Speech playback speed: ${label} (click to cycle)`);
+        rateChip.classList.remove("is-on");
       }
     } finally {
       // Records queued by the writes above are delivered at the next microtask
@@ -863,10 +877,11 @@ function injectStyle() {
     .ows-chip-mute svg, .ows-chip-mic svg { width: 14px; height: 14px; }
     .ows-chip-stt { order: 3; }
     .ows-chip-lang { order: 4; }
-    [data-act="digest"] { order: 5; }
-    [data-act="no-delegate"] { order: 6; }
-    [data-act="stop"] { order: 7; }
-    [data-act="clear"] { order: 8; }
+    .ows-chip-rate { order: 5; font-family: var(--font-family-mono, ui-monospace, monospace); }
+    [data-act="digest"] { order: 6; }
+    [data-act="no-delegate"] { order: 7; }
+    [data-act="stop"] { order: 8; }
+    [data-act="clear"] { order: 9; }
     .ows-chip-expand { flex: 0 0 auto; }
     .ows-chip { font: inherit; font-size: 11px; padding: 2px 7px; border-radius: 7px; cursor: pointer;
       background: var(--v2-background-bg-layer-02, transparent); color: var(--v2-text-text-muted, inherit);
