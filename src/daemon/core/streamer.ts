@@ -130,11 +130,23 @@ export class StreamerSession {
     if (existing) {
       try {
         const info = await this.client.getSession(existing.streamerID, existing.directory);
+        let activeDir = info.directory || existing.directory;
+        // Keep streamer strictly aligned with its main session's directory.
+        if (this.directory && activeDir && activeDir !== this.directory) {
+          await this.client.moveSession(existing.streamerID, activeDir, this.directory).catch(() => undefined);
+          activeDir = this.directory;
+          this.registry.touch(this.mainSessionID, { directory: this.directory });
+          this.log.info("streamer directory realigned with main session", {
+            main: this.mainSessionID,
+            streamer: existing.streamerID,
+            to: this.directory,
+          });
+        }
         if (info.agent !== this.opts.agent) {
-          await this.client.setSessionAgent(existing.streamerID, existing.directory, this.opts.agent).catch(() => undefined);
+          await this.client.setSessionAgent(existing.streamerID, activeDir, this.opts.agent).catch(() => undefined);
         }
         if (model && this.appliedModelKey !== modelKey) {
-          await this.client.setSessionModel(existing.streamerID, existing.directory, model).catch(() => undefined);
+          await this.client.setSessionModel(existing.streamerID, activeDir, model).catch(() => undefined);
           this.appliedModelKey = modelKey;
         }
         this.hooks.onStreamerID(existing.streamerID);

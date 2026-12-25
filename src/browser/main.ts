@@ -351,6 +351,8 @@ class CockpitApp {
     this.sessionID = next;
     if (nextDirectory) this.directory = nextDirectory;
     this.lastMetaKey = "";
+    this.recentSpoken = [];
+    this.ui.resetSession();
     // Never guess from the global default on a session switch: mark the chip
     // pending until the daemon's authoritative state/status arrives.
     this.ui.update({ noDelegatePending: true });
@@ -744,33 +746,52 @@ class CockpitApp {
 
   private async injectIntoRuneComposer(text: string): Promise<boolean> {
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const findPromptTextarea = (): HTMLTextAreaElement | null =>
+      document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Prompt"]:not([inert])') ??
+      document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Text input"]:not([inert])') ??
+      document.querySelector<HTMLTextAreaElement>("[data-rune-a11y] textarea:not([inert])") ??
+      document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Prompt"], textarea[aria-label="Text input"]');
     try {
       const a11yButtons = () => [...document.querySelectorAll<HTMLButtonElement>('[data-rune-a11y] button')];
-      let ta = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Text input"]');
+      let ta = findPromptTextarea();
       if (!ta || document.activeElement !== ta) {
-        const promptBtn = a11yButtons().find((b) => (b.getAttribute("aria-label") || b.textContent || "").trim() === "Prompt");
+        const promptBtn = a11yButtons().find((b) => (b.getAttribute("aria-label") || b.textContent || "").trim().toLowerCase() === "prompt");
         if (promptBtn) promptBtn.click();
         else document.getElementById("composer")?.click();
         await sleep(80);
-        ta = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Text input"]');
+        ta = findPromptTextarea();
       }
       if (!ta) {
         log.warn("in-page inject: Rune textarea not found");
         return false;
       }
-      ta.focus();
-      await sleep(60);
-      ta.dispatchEvent(new KeyboardEvent("keydown", { key: "a", code: "KeyA", ctrlKey: true, bubbles: true, cancelable: true }));
-      const dt = new DataTransfer();
-      dt.setData("text/plain", text);
-      const pasteEv = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
-      const accepted = !ta.dispatchEvent(pasteEv);
+      let accepted = false;
+      for (let pasteAttempt = 0; pasteAttempt < 4; pasteAttempt++) {
+        ta = findPromptTextarea() ?? ta;
+        ta.removeAttribute("inert");
+        ta.style.pointerEvents = "auto";
+        ta.focus();
+        await sleep(pasteAttempt === 0 ? 40 : 70);
+        ta.dispatchEvent(new KeyboardEvent("keydown", { key: "a", code: "KeyA", ctrlKey: true, bubbles: true, cancelable: true }));
+        const dt = new DataTransfer();
+        dt.setData("text/plain", text);
+        const pasteEv = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+        accepted = !ta.dispatchEvent(pasteEv);
+        if (accepted) break;
+        const promptBtn = a11yButtons().find((b) => (b.getAttribute("aria-label") || b.textContent || "").trim().toLowerCase() === "prompt");
+        if (promptBtn) promptBtn.click();
+        else document.getElementById("composer")?.click();
+      }
+      if (!accepted) {
+        log.warn("in-page inject: Rune did not accept paste event", { chars: text.length });
+        return false;
+      }
       // Let Rune commit the pasted text into its WASM composer state and arm Send.
       await sleep(220);
       for (let attempt = 0; attempt < 3; attempt++) {
         for (let i = 0; i < 15; i++) {
-          const sendBtn = a11yButtons().find((b) => (b.getAttribute("aria-label") || b.textContent || "").trim() === "Send");
-          if (sendBtn && !sendBtn.disabled) {
+          const sendBtn = a11yButtons().find((b) => (b.getAttribute("aria-label") || b.textContent || "").trim().toLowerCase() === "send");
+          if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true") {
             sendBtn.click();
             await sleep(450);
             if (location.href.includes("session=") || !ta.value.trim()) {

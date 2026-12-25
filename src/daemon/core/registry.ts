@@ -53,6 +53,12 @@ export class Registry {
   }
 
   bind(sessionID: string, binding: StreamerBinding) {
+    // Enforce strict 1-to-1 invariant: a streamerID belongs to at most one main session.
+    for (const [existingMain, existing] of Object.entries(this.data.streamers)) {
+      if (existingMain !== sessionID && existing.streamerID === binding.streamerID) {
+        delete this.data.streamers[existingMain];
+      }
+    }
     this.data.streamers[sessionID] = binding;
     this.scheduleSave();
   }

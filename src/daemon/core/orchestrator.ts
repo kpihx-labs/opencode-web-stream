@@ -313,13 +313,14 @@ export class Orchestrator {
         this.log.info("live armed for a new session", { directory: directoryHint });
       } else {
         this.pendingLive.delete(directoryHint);
+        this.discardVirtualSession(directoryHint);
       }
       return { sessionID: "", title: "", directory: directoryHint, state: enabled ? "listening" : "idle", live: enabled, lang: this.cfg.speech.default };
     }
     if (this.isStreamer(sessionID)) return undefined;
     let s = this.sessions.get(sessionID);
     if (!s) {
-      const directory = directoryHint || (await this.resolveDirectory(sessionID));
+      const directory = (await this.resolveDirectory(sessionID)) || directoryHint;
       if (!directory) {
         this.log.warn("cannot resolve directory for session", { sessionID });
         return undefined;
@@ -361,7 +362,20 @@ export class Orchestrator {
   /** Fill title, agent, model, last prompt and answer from the server. */
   private async hydrate(s: Session) {
     try {
-      const info = await this.client.getSession(s.id, s.directory);
+      let info = await this.client.getSession(s.id, s.directory).catch(async (err) => {
+        // Stale client directoryHint: resolve the authoritative directory from OpenCode.
+        const resolved = await this.resolveDirectory(s.id);
+        if (resolved && resolved !== s.directory) {
+          s.directory = resolved;
+          return this.client.getSession(s.id, resolved);
+        }
+        throw err;
+      });
+      if (info.directory && info.directory !== s.directory) {
+        // Align directory synchronously BEFORE startStreamer() runs so the streamer is never created in the wrong folder.
+        s.directory = info.directory;
+        if (s.streamer) await s.streamer.moveDirectory(info.directory);
+      }
       this.applySessionInfo(s, info);
     } catch (e) {
       this.log.warn("hydrate: session lookup failed", { sessionID: s.id, error: e instanceof Error ? e.message : String(e) });
@@ -438,6 +452,13 @@ export class Orchestrator {
     if (known) return known;
     const bound = this.registry.binding(sessionID)?.directory;
     if (bound) return bound;
+    // OpenCode 2 V2 `/api/session/:id` returns `location.directory` directly without needing a project scan.
+    try {
+      const direct = await this.client.getSession(sessionID, "");
+      if (direct.directory) return direct.directory;
+    } catch {
+      // Fall back to project worktree scan (V1 / older servers).
+    }
     try {
       const projects = await this.client.listProjects();
       for (const p of projects) {
@@ -454,20 +475,38 @@ export class Orchestrator {
     return undefined;
   }
 
+  /** Cleanly dispose any leftover virgin-session virtual streamer so it never leaks into another session. */
+  private discardVirtualSession(directory?: string) {
+    const virtual = this.sessions.get("");
+    const binding = this.registry.binding("");
+    if (directory && virtual?.directory && virtual.directory !== directory) return;
+    if (binding) {
+      if (this.streamerIDs.get(binding.streamerID) === "") this.streamerIDs.delete(binding.streamerID);
+      this.registry.unbind("");
+    }
+    if (virtual) {
+      virtual.streamer?.dispose();
+      this.sessions.delete("");
+    }
+  }
+
   /**
    * A voice turn on a virgin session used an in-memory virtual session (id "")
    * with a streamer bound to it. When the web app creates the real session,
    * move that binding onto the real id rather than leaving an orphan and
-   * starting a second streamer. The server-side streamer session keeps its
-   * context, so it resumes narration instead of starting over.
+   * starting a second streamer. Strict guards prevent ever stealing a virtual
+   * streamer into an unrelated or already-bound session or another directory.
    */
-  private adoptVirtualStreamer(realID: string): boolean {
+  private adoptVirtualStreamer(realID: string, expectedDir?: string): boolean {
+    if (!realID || this.registry.binding(realID)) return false;
     const virtual = this.sessions.get("");
     if (!virtual) return false;
+    if (expectedDir && virtual.directory && virtual.directory !== expectedDir) return false;
     const binding = this.registry.binding("");
     if (binding) {
       this.registry.unbind("");
-      this.registry.bind(realID, binding);
+      const aligned = expectedDir ? { ...binding, directory: expectedDir } : binding;
+      this.registry.bind(realID, aligned);
       if (this.streamerIDs.get(binding.streamerID) === "") this.streamerIDs.set(binding.streamerID, realID);
     }
     virtual.streamer?.dispose();
@@ -622,7 +661,7 @@ export class Orchestrator {
           // by a voice turn, and live was explicitly armed for this directory.
           if (type === "session.created" && !info.parentID && !s.liveRequested && s.directory && this.pendingLive.has(s.directory)) {
             this.pendingLive.delete(s.directory);
-            this.adoptVirtualStreamer(info.id);
+            this.adoptVirtualStreamer(info.id, s.directory);
             s.live = true;
             s.liveRequested = true;
             this.out.rebind(
@@ -1569,6 +1608,10 @@ export class Orchestrator {
       }
       // A virgin turn still goes through the decision layer. The virtual
       // session is in-memory only: no main session is fabricated on the server.
+      const prevVirtual = this.sessions.get("");
+      if (prevVirtual && prevVirtual.directory && prevVirtual.directory !== dir) {
+        this.discardVirtualSession();
+      }
       const s = this.ensureSession("", dir);
       s.live = true;
       s.liveRequested = true;
@@ -1606,9 +1649,11 @@ export class Orchestrator {
     const s = this.sessions.get(sessionID);
     if (!s || !s.liveRequested || !s.live) return "live_off";
     // The web app may have created this session without the SSE event reaching
-    // us first: fold any virgin-session streamer binding into it now so no
-    // orphan is left behind.
-    this.adoptVirtualStreamer(sessionID);
+    // us first: fold any matching virgin-session streamer binding into it ONLY
+    // if this session has no prior history and shares the same directory.
+    if (s.userMessages.size <= 1) {
+      this.adoptVirtualStreamer(sessionID, s.directory);
+    }
     if (opts.agent || opts.model || opts.modelLabel) {
       await this.syncClientMeta(s, { agent: opts.agent, model: opts.model, modelLabel: opts.modelLabel }, { pushToServer: true });
     }
