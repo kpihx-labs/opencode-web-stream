@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync, existsSyn
 import { execFile } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type { FeedEntry } from "../../shared/protocol.js";
 
 /**
  * Persistent state that must survive a daemon or OpenCode restart:
@@ -26,9 +27,11 @@ type RegistryFile = {
   streamers: Record<string, StreamerBinding>;
   prefs: Record<string, SessionPrefs>;
   aliases: Alias[];
+  feed?: Record<string, FeedEntry[]>;
 };
 
-const EMPTY: RegistryFile = { version: 1, streamers: {}, prefs: {}, aliases: [] };
+const EMPTY: RegistryFile = { version: 1, streamers: {}, prefs: {}, aliases: [], feed: {} };
+const MAX_FEED_PER_SESSION = 60;
 
 export class Registry {
   private data: RegistryFile;
@@ -82,6 +85,48 @@ export class Registry {
     const defined = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
     this.data.prefs[sessionID] = { ...this.data.prefs[sessionID], ...defined };
     this.scheduleSave();
+  }
+
+  feed(sessionID: string): FeedEntry[] {
+    return (this.data.feed?.[sessionID] ?? []).slice();
+  }
+
+  appendFeed(sessionID: string, entry: FeedEntry) {
+    this.data.feed ??= {};
+    const list = (this.data.feed[sessionID] ??= []);
+    if (entry.kind === "say" && entry.utteranceId && list.some((e) => e.utteranceId === entry.utteranceId)) {
+      return;
+    }
+    list.push(entry);
+    if (list.length > MAX_FEED_PER_SESSION) {
+      list.splice(0, list.length - MAX_FEED_PER_SESSION);
+    }
+    this.scheduleSave();
+  }
+
+  setFeed(sessionID: string, entries: FeedEntry[]) {
+    this.data.feed ??= {};
+    this.data.feed[sessionID] = entries.slice(-MAX_FEED_PER_SESSION);
+    this.scheduleSave();
+  }
+
+  moveFeed(fromSessionID: string, toSessionID: string) {
+    if (!this.data.feed || fromSessionID === toSessionID) return;
+    const prev = this.data.feed[fromSessionID];
+    if (!prev?.length) {
+      delete this.data.feed[fromSessionID];
+      return;
+    }
+    const existing = this.data.feed[toSessionID] ?? [];
+    this.data.feed[toSessionID] = [...prev, ...existing].slice(-MAX_FEED_PER_SESSION);
+    delete this.data.feed[fromSessionID];
+    this.scheduleSave();
+  }
+
+  clearFeed(sessionID: string) {
+    if (this.data.feed && delete this.data.feed[sessionID]) {
+      this.scheduleSave();
+    }
   }
 
   aliases(): Alias[] {
@@ -170,6 +215,7 @@ function load(path: string): RegistryFile {
       streamers: parsed.streamers ?? {},
       prefs: parsed.prefs ?? {},
       aliases: Array.isArray(parsed.aliases) ? parsed.aliases : [],
+      feed: parsed.feed && typeof parsed.feed === "object" ? parsed.feed : {},
     };
   } catch {
     return structuredClone(EMPTY);

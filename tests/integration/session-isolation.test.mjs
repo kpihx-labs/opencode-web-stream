@@ -96,6 +96,18 @@ test("two main sessions in the same directory get strictly distinct 1-to-1 strea
     assert.ok(!promptsA.some((t) => t.includes("talk about session beta")));
     assert.ok(promptsB.some((t) => t.includes("talk about session beta")));
     assert.ok(!promptsB.some((t) => t.includes("talk about session alpha")));
+
+    // Verify per-session persisted feed history: returning to A restores A's transcript,
+    // B has only B's transcript, and a brand-new session C has empty history.
+    const histA = await ctx.orch.historyFor("ses_A");
+    const histB = await ctx.orch.historyFor("ses_B");
+    const histC = await ctx.orch.historyFor("ses_C_never_live");
+    assert.ok(histA.some((e) => e.kind === "heard" && e.raw === "talk about session alpha"));
+    assert.ok(histA.some((e) => e.kind === "say" && e.text === "OK."));
+    assert.ok(!histA.some((e) => e.raw === "talk about session beta"));
+    assert.ok(histB.some((e) => e.kind === "heard" && e.raw === "talk about session beta"));
+    assert.ok(!histB.some((e) => e.raw === "talk about session alpha"));
+    assert.deepEqual(histC, []);
   } finally {
     await ctx.cleanup();
   }
@@ -158,15 +170,16 @@ test("Registry.bind enforces strict 1-to-1 streamerID ownership", () => {
   }
 });
 
-test("browser bundle fixes Rune inject_composer (PC + phone) and resets feed on session switch", () => {
+test("browser bundle fixes Rune inject_composer (PC + phone) and hydrates per-session history on switch", () => {
   // Must target Rune's real non-inert Prompt textarea, not only the old inert Text input stub.
   assert.match(bundle, /textarea\[aria-label="Prompt"\]:not\(\[inert\]\)/);
   // Must verify ClipboardEvent paste acceptance before submitting via Send / Enter.
   assert.match(bundle, /new ClipboardEvent\("paste"/);
   assert.match(bundle, /accepted = !ta\.dispatchEvent\(pasteEv\)/);
-  // Must reset UI feed and echo buffer on session switch.
-  assert.match(bundle, /resetSession\(\)/);
-  assert.match(bundle, /this\.ui\.resetSession\(\)/);
+  // Must load persisted per-session history from daemon (never wipe permanent history) and stop audio immediately on switch.
+  assert.match(bundle, /case "history":/);
+  assert.match(bundle, /loadHistory\(/);
+  assert.match(bundle, /history\.replaceState/);
   assert.match(bundle, /this\.recentSpoken = \[\]/);
   // Top-right anchored dock above composer (no internal top:53px overlap).
   assert.match(bundle, /data-opencode-composer-bar/);

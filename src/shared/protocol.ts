@@ -101,10 +101,22 @@ export type DaemonStatus = {
   sessions: SessionSnapshot[];
 };
 
+/** One persisted cockpit feed entry for a (main, streamer) session pair. */
+export type FeedEntry = {
+  kind: "heard" | "say" | "inject" | "note";
+  time: number;
+  raw?: string;
+  corrected?: string;
+  decision?: string;
+  text?: string;
+  utteranceId?: string;
+};
+
 export type ServerMessage =
   | { type: "hello"; status: DaemonStatus; speakerToken: string }
   | { type: "status"; status: DaemonStatus }
   | { type: "state"; sessionID: string; state: LiveState; blocked?: SessionSnapshot["blocked"]; noDelegate?: boolean }
+  | { type: "history"; sessionID: string; entries: FeedEntry[] }
   | { type: "speak"; utterance: Utterance }
   /** Cancel one utterance, one stream, or everything for a session. */
   | { type: "cancel"; sessionID: string; utteranceId?: string; streamId?: string }

@@ -220,10 +220,17 @@ export class Hub implements Outbound {
             this.send(client, { type: "reload", reason: `protocol ${msg.protocol} != ${PROTOCOL_VERSION}` });
             return;
           }
+          const prevSessionID = client.sessionID;
           client.sessionID = msg.sessionID;
           if (msg.directory) client.directory = msg.directory;
           client.visible = msg.visible;
           client.attachedAt = Date.now();
+          // If the user switched sessions without clicking live off, put the old
+          // session cleanly to standby when no other client is still following it.
+          if (prevSessionID !== undefined && prevSessionID !== msg.sessionID) {
+            const stillFollowed = [...this.clients.values()].some((c) => c !== client && c.sessionID === prevSessionID);
+            if (!stillFollowed) void this.orchestrator.setLive(prevSessionID, false);
+          }
           this.orchestrator.prewarm(msg.sessionID, client.directory, { agent: msg.agent, model: msg.model, modelLabel: msg.modelLabel });
           const snap = msg.sessionID ? this.orchestrator.snapshot(msg.sessionID) : undefined;
           if (snap) {
@@ -233,21 +240,46 @@ export class Hub implements Outbound {
             // New-session page: give the chip an authoritative default on SPA navigation.
             void this.status().then((status) => this.send(client, { type: "status", status }));
           }
+          const targetSid = msg.sessionID;
+          void this.orchestrator.historyFor(targetSid).then((entries) => {
+            if (client.sessionID === targetSid) {
+              this.send(client, { type: "history", sessionID: targetSid, entries });
+            }
+          });
           return;
         }
-        case "detach":
+        case "detach": {
+          const prev = client.sessionID;
           if (client.sessionID === msg.sessionID) client.sessionID = undefined;
+          if (prev && prev === msg.sessionID) {
+            const stillFollowed = [...this.clients.values()].some((c) => c !== client && c.sessionID === prev);
+            if (!stillFollowed) void this.orchestrator.setLive(prev, false);
+          }
           return;
+        }
         case "live": {
+          const prev = client.sessionID;
           client.sessionID = msg.sessionID;
           if (msg.directory) client.directory = msg.directory;
+          if (msg.enabled && prev !== undefined && prev !== msg.sessionID) {
+            const stillFollowed = [...this.clients.values()].some((c) => c !== client && c.sessionID === prev);
+            if (!stillFollowed) void this.orchestrator.setLive(prev, false);
+          }
           const snap = await this.orchestrator.setLive(msg.sessionID, msg.enabled, client.directory, msg.lang, {
             agent: msg.agent,
             model: msg.model,
             modelLabel: msg.modelLabel,
           });
           if (!snap) this.send(client, { type: "error", message: "no_directory" });
-          else this.send(client, { type: "state", sessionID: msg.sessionID, state: snap.state, blocked: snap.blocked, noDelegate: snap.noDelegate });
+          else {
+            this.send(client, { type: "state", sessionID: msg.sessionID, state: snap.state, blocked: snap.blocked, noDelegate: snap.noDelegate });
+            if (msg.enabled) {
+              const entries = await this.orchestrator.historyFor(msg.sessionID);
+              if (client.sessionID === msg.sessionID) {
+                this.send(client, { type: "history", sessionID: msg.sessionID, entries });
+              }
+            }
+          }
           this.broadcastStatus();
           return;
         }

@@ -14,7 +14,7 @@ import type {
 } from "../../shared/opencode-events.js";
 import { DELEGATION_DISABLED } from "../../shared/protocol.js";
 import { isTextPart, isToolPart } from "../../shared/opencode-events.js";
-import { MAX_UTTERANCE_CHARS, type ControlAction, type LiveState, type ServerMessage, type SessionSnapshot, type SpeechKind, type Utterance } from "../../shared/protocol.js";
+import { MAX_UTTERANCE_CHARS, type ControlAction, type FeedEntry, type LiveState, type ServerMessage, type SessionSnapshot, type SpeechKind, type Utterance } from "../../shared/protocol.js";
 import { shortLang, type Config } from "../config.js";
 import type { Logger, ScopedLogger } from "../log.js";
 import type { ComposerGateway } from "../transport/composer.js";
@@ -484,6 +484,7 @@ export class Orchestrator {
       if (this.streamerIDs.get(binding.streamerID) === "") this.streamerIDs.delete(binding.streamerID);
       this.registry.unbind("");
     }
+    this.registry.clearFeed("");
     if (virtual) {
       virtual.streamer?.dispose();
       this.sessions.delete("");
@@ -509,10 +510,52 @@ export class Orchestrator {
       this.registry.bind(realID, aligned);
       if (this.streamerIDs.get(binding.streamerID) === "") this.streamerIDs.set(binding.streamerID, realID);
     }
+    this.registry.moveFeed("", realID);
     virtual.streamer?.dispose();
     this.sessions.delete("");
     this.log.info("virtual streamer adopted by web session", { sessionID: realID, streamer: binding?.streamerID });
     return Boolean(binding);
+  }
+
+  /**
+   * Return the persisted cockpit feed history for a (main, streamer) session pair.
+   * If the local feed cache is empty yet a bound streamer session already exists
+   * on OpenCode, hydrate past voice/say turns directly from that streamer session.
+   */
+  async historyFor(sessionID: string): Promise<FeedEntry[]> {
+    const existing = this.registry.feed(sessionID);
+    if (existing.length > 0 || !sessionID) return existing;
+    const binding = this.registry.binding(sessionID);
+    if (!binding) return [];
+    try {
+      const msgs = await this.client.messages(binding.streamerID, binding.directory, 40);
+      const hydrated: FeedEntry[] = [];
+      for (const m of msgs) {
+        const ts = m.info.time?.created ?? Date.now();
+        const body = m.parts
+          .filter((p) => isTextPart(p) && !(p as { synthetic?: boolean }).synthetic)
+          .map((p) => (p as { text: string }).text)
+          .join("\n")
+          .trim();
+        if (!body) continue;
+        if (m.info.role === "user") {
+          const voiceMatch = body.match(/^\[VOICE\][\s\S]*?^transcript:\s*(.+)$/m);
+          if (voiceMatch?.[1]) {
+            const raw = voiceMatch[1].trim();
+            hydrated.push({ kind: "heard", time: ts, raw, corrected: raw, decision: "voice" });
+          }
+        } else {
+          for (const tag of body.matchAll(/<(?:say|reply|clarify)(?:\s[^>]*)?>([\s\S]*?)<\/(?:say|reply|clarify)>/gi)) {
+            const text = tag[1]?.trim();
+            if (text) hydrated.push({ kind: "say", time: ts, text });
+          }
+        }
+      }
+      if (hydrated.length > 0) this.registry.setFeed(sessionID, hydrated);
+      return this.registry.feed(sessionID);
+    } catch {
+      return [];
+    }
   }
 
   private async startStreamer(s: Session) {
@@ -1458,6 +1501,13 @@ export class Orchestrator {
     if (ctx.transcript !== undefined) {
       const corrected = s.prefs.noDelegate ? undefined : (decisions.find((d) => d.kind === "inject") as Extract<Decision, { kind: "inject" }> | undefined);
       s.lastHeard = { raw: ctx.transcript, corrected: corrected?.text ?? ctx.transcript };
+      this.registry.appendFeed(s.id, {
+        kind: "heard",
+        time: Date.now(),
+        raw: ctx.transcript,
+        corrected: corrected?.text ?? ctx.transcript,
+        decision: decisionLabel,
+      });
       this.out.toSession(s.id, { type: "heard", sessionID: s.id, raw: ctx.transcript, corrected: corrected?.text ?? ctx.transcript, decision: decisionLabel });
       const quiet = decisions.every((d) => d.kind === "quiet" || d.kind === "learn");
       if (quiet) {
@@ -1527,6 +1577,12 @@ export class Orchestrator {
       s.recentSpoken.shift();
     }
     if (kind === "blocked" && s.status !== "idle" && s.phase !== "waiting_user") this.setPhase(s, "waiting_user");
+    this.registry.appendFeed(utterance.sessionID, {
+      kind: "say",
+      time: Date.now(),
+      text: utterance.text,
+      utteranceId: utterance.id,
+    });
     this.out.speak(utterance);
     this.log.debug("speak", { sessionID: s.id, kind, text: clean.slice(0, 120) });
     return true;
@@ -1884,6 +1940,7 @@ export class Orchestrator {
         model: s.model && s.model.modelID ? s.model : undefined,
         parts: [{ type: "text", text }],
       });
+      this.registry.appendFeed(s.id, { kind: "inject", time: Date.now(), text });
       this.out.toSession(s.id, { type: "inject_done", sessionID: s.id, injectId: id, ok: true });
       this.log.info("injected", { sessionID: s.id, mode, text: text.slice(0, 120) });
     } catch (e) {

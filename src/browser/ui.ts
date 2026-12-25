@@ -1,4 +1,4 @@
-import type { LiveState } from "../shared/protocol.js";
+import type { FeedEntry, LiveState } from "../shared/protocol.js";
 
 /**
  * The cockpit's surface inside OpenCode Web.
@@ -471,12 +471,12 @@ export class Cockpit {
     if (this.levelBar) this.levelBar.style.transform = `scaleY(${Math.max(0.08, Math.min(1, level)).toFixed(3)})`;
   }
 
-  private appendEntry(kind: "heard" | "say" | "inject" | "note", html: string): HTMLElement | undefined {
+  private appendEntry(kind: "heard" | "say" | "inject" | "note", html: string, timestamp?: number): HTMLElement | undefined {
     if (!this.feed) return undefined;
     const nearBottom = this.feed.scrollHeight - this.feed.scrollTop - this.feed.clientHeight < 28;
     const row = document.createElement("div");
     row.className = `ows-entry ows-entry-${kind}`;
-    const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const time = new Date(timestamp ?? Date.now()).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
     row.innerHTML = `<span class="ows-time">${time}</span><div class="ows-entry-body">${html}</div>`;
     this.painting = true;
     try {
@@ -492,8 +492,8 @@ export class Cockpit {
     return row;
   }
 
-  /** Clear all per-session feed rows and transient UI state on session switch. */
-  resetSession() {
+  /** Render the persisted feed history for the currently active session. */
+  loadHistory(entries: FeedEntry[]) {
     this.announcedSayIds.clear();
     this.injectText = "";
     if (this.interimLine) {
@@ -501,6 +501,24 @@ export class Cockpit {
       this.interimLine.hidden = true;
     }
     this.clearFeed();
+    for (const entry of entries) {
+      if (entry.kind === "heard" && entry.raw) {
+        const corrected = entry.corrected ?? entry.raw;
+        const decision = entry.decision ?? "";
+        const changed = corrected && corrected.toLowerCase() !== entry.raw.toLowerCase();
+        const body = changed
+          ? `<span class="ows-tag">heard</span> <span class="ows-raw">${escapeHtml(entry.raw)}</span> <span class="ows-arrow">→</span> ${escapeHtml(corrected)} <span class="ows-decision">${escapeHtml(decision)}</span>`
+          : `<span class="ows-tag">heard</span> ${escapeHtml(entry.raw)} <span class="ows-decision">${escapeHtml(decision)}</span>`;
+        this.appendEntry("heard", body, entry.time);
+      } else if (entry.kind === "say" && entry.text) {
+        if (entry.utteranceId) this.announcedSayIds.add(entry.utteranceId);
+        this.appendEntry("say", `<span class="ows-tag ows-tag-say">saying</span> ${escapeHtml(entry.text)}`, entry.time);
+      } else if (entry.kind === "inject" && entry.text) {
+        this.appendEntry("inject", `<span class="ows-tag ows-tag-inject">sent ✓</span> ${escapeHtml(entry.text)}`, entry.time);
+      } else if (entry.kind === "note" && entry.text) {
+        this.appendEntry("note", escapeHtml(entry.text), entry.time);
+      }
+    }
   }
 
   private clearFeed() {

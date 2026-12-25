@@ -230,7 +230,12 @@ class CockpitApp {
       historyPush(...args);
       queueMicrotask(() => this.syncSession());
     };
-    window.setInterval(() => this.syncSession(), 1500);
+    const historyReplace = history.replaceState.bind(history);
+    history.replaceState = (...args: Parameters<typeof history.replaceState>) => {
+      historyReplace(...args);
+      queueMicrotask(() => this.syncSession());
+    };
+    window.setInterval(() => this.syncSession(), 350);
 
     if (readFlag(LIVE_KEY, false)) {
       log.info("restoring live mode");
@@ -307,8 +312,13 @@ class CockpitApp {
       this.syncMeta();
       return;
     }
-    // Debounce two identical reads. Rune Web rewrites the URL on navigation;
-    // switching the cockpit on a transient read is how ghost sessions appeared.
+    // Silence any audio from the session we are leaving IMMEDIATELY so it never
+    // keeps talking while the URL switch debounces.
+    if (this.live && this.sessionID && next !== this.sessionID) {
+      this.player.cancel();
+    }
+    // Debounce transient URL rewrites during navigation; commit quickly (150ms)
+    // so leaving a live session puts it to standby right away.
     if (next !== this.sessionCandidate) {
       this.sessionCandidate = next;
       if (this.sessionSwitchTimer) window.clearTimeout(this.sessionSwitchTimer);
@@ -316,7 +326,7 @@ class CockpitApp {
         this.sessionSwitchTimer = undefined;
         const stable = sessionIdFromLocation();
         if (stable === this.sessionCandidate && stable !== this.sessionID) this.applySessionSwitch(stable);
-      }, 500);
+      }, 150);
       return;
     }
     // The candidate was seen twice: commit immediately.
@@ -352,7 +362,9 @@ class CockpitApp {
     if (nextDirectory) this.directory = nextDirectory;
     this.lastMetaKey = "";
     this.recentSpoken = [];
-    this.ui.resetSession();
+    // Clear the view temporarily until the daemon sends the authoritative
+    // persisted `history` for `next` (which arrives right after `attach`).
+    this.ui.loadHistory([]);
     // Never guess from the global default on a session switch: mark the chip
     // pending until the daemon's authoritative state/status arrives.
     this.ui.update({ noDelegatePending: true });
@@ -851,7 +863,13 @@ class CockpitApp {
         this.ui.update({ state: msg.state });
         return;
       }
+      case "history": {
+        if (msg.sessionID !== this.sessionID) return;
+        this.ui.loadHistory(msg.entries);
+        return;
+      }
       case "speak": {
+        if (!this.live) return;
         if (this.muted && msg.utterance.kind !== "blocked") return;
         this.player.enqueue(msg.utterance);
         return;
