@@ -376,6 +376,7 @@ export class Hub implements Outbound {
       decision: this.deps.decision?.describe(),
       speech: { languages: this.deps.cfg.speech.languages, default: this.deps.cfg.speech.default },
       defaultNoDelegate: this.orchestrator.defaultNoDelegate,
+      agents: await this.orchestrator.agentCatalog(),
       sessions: this.orchestrator.snapshots(),
     };
   }

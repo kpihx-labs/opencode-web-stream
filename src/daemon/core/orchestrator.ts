@@ -132,6 +132,8 @@ export class Orchestrator {
   private readonly pendingMetaByDir = new Map<string, { agent?: string; model?: { providerID: string; modelID: string }; modelLabel?: string }>();
   /** Cached agent descriptions from OpenCode `/api/agent`. */
   private readonly agentDescriptions = new Map<string, string>();
+  /** Canonical agent ids and display names from OpenCode `/api/agent`. */
+  private agentCatalogCache: Array<{ id: string; name?: string }> = [];
   private agentsLoaded = false;
   /** Cached provider + model catalog for deterministic label -> {providerID, modelID} resolution. */
   private readonly modelLabelIndex = new Map<string, { providerID: string; modelID: string }>();
@@ -595,11 +597,17 @@ export class Orchestrator {
     }
   }
 
+  async agentCatalog(): Promise<Array<{ id: string; name?: string }>> {
+    await this.ensureAgentDescriptions();
+    return this.agentCatalogCache;
+  }
+
   private async ensureAgentDescriptions(directory?: string) {
     if (this.agentsLoaded) return;
     this.agentsLoaded = true;
     try {
       const agents = await this.client.listAgents(directory);
+      this.agentCatalogCache = agents.map((a) => ({ id: a.id, name: a.name }));
       for (const a of agents) {
         if (a.description) {
           if (a.id) this.agentDescriptions.set(a.id.toLowerCase(), a.description);

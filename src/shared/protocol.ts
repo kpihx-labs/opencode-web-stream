@@ -98,6 +98,8 @@ export type DaemonStatus = {
   speech: { languages: string[]; default: string };
   /** Context-only default applied to sessions created from the new-session page. */
   defaultNoDelegate?: boolean;
+  /** Canonical agent ids and display names from the server's /api/agent catalog. */
+  agents: Array<{ id: string; name?: string }>;
   sessions: SessionSnapshot[];
 };
 

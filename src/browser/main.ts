@@ -37,6 +37,14 @@ const MIC_KEY = "opencodeWebStream.mic";
 const RATE_KEY = "opencodeWebStream.rate";
 const RATE_STEPS = [1, 1.25, 1.5, 1.75, 2, 0.85];
 const NO_DELEGATE_KEY = "opencodeWebStream.noDelegate";
+/** Canonical agent catalog from the daemon's /api/agent status, never guessed from case. */
+let canonicalAgents: Array<{ id: string; name?: string }> = [];
+
+/** Resolve a display label to a canonical agent id, case-insensitively. */
+function canonicalAgentId(label: string, agents: Array<{ id: string; name?: string }>): string {
+  return agents.find((a) => a.id.toLowerCase() === label.toLowerCase() || a.name?.toLowerCase() === label.toLowerCase())?.id ?? label;
+}
+
 /** A barge-in with no words behind it: resume rather than sit in silence. */
 const FALSE_BARGE_IN_MS = 2200;
 
@@ -908,6 +916,11 @@ class CockpitApp {
     switch (msg.type) {
       case "hello":
       case "status": {
+        const agents = msg.status.agents;
+        if (agents && (agents.length !== canonicalAgents.length || agents.some((a, i) => a.id !== canonicalAgents[i]?.id))) {
+          canonicalAgents = agents;
+          this.syncMeta(true);
+        }
         this.serverVoice = msg.status.tts.ready;
         this.applySttStatus(msg.status.stt);
         if (msg.status.speech?.languages?.length) this.languages = msg.status.speech.languages;
@@ -1340,8 +1353,8 @@ export function parseAgentLabel(text: string): string | undefined {
   const value = text.replace(/^choose agent\s*:\s*/i, "").trim();
   if (!value || /^choose agent$/i.test(value)) return undefined;
   const name = value.split(/[\s·,]+/)[0];
-  // Canonical ids are lowercase; Rune capitalises the display label.
-  return name.toLowerCase();
+  // Canonical ids come from /api/agent, not from lowercasing the display label.
+  return canonicalAgentId(name, canonicalAgents);
 }
 
 /**
@@ -1376,7 +1389,11 @@ export function resolveUiMeta(
       // Inlined (not a helper call): this function is extracted standalone by
       // the unit tests, so it cannot rely on an outer symbol.
       const parsed = agentText.replace(/^choose agent\s*:\s*/i, "").trim();
-      domAgent = !parsed || /^choose agent$/i.test(parsed) ? undefined : parsed.split(/[\s·,]+/)[0].toLowerCase();
+      const agents = typeof canonicalAgents === "undefined" ? [] : canonicalAgents;
+      const label = parsed.split(/[\s·,]+/)[0];
+      domAgent = !parsed || /^choose agent$/i.test(parsed)
+        ? undefined
+        : agents.find((a) => a.id.toLowerCase() === label.toLowerCase() || a.name?.toLowerCase() === label.toLowerCase())?.id ?? label;
       const domModel = document.querySelector<HTMLElement>('button[data-action="composer-model"]')?.textContent?.trim();
       if (domModel) modelLabel = domModel;
     }
