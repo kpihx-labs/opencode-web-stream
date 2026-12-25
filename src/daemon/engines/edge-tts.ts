@@ -457,6 +457,7 @@ export async function synthesizeEdgeTts(
   opts: { voice?: string; lang?: string; speed?: number; timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<EdgeTtsOutput> {
   const voice = normalizeEdgeVoice(opts.voice, opts.lang);
+  const fallback = normalizeEdgeVoice(undefined, opts.lang);
   const rate = speedToRate(opts.speed ?? 1.0);
   const timeoutMs = opts.timeoutMs ?? 0;
 
@@ -465,6 +466,10 @@ export async function synthesizeEdgeTts(
   } catch (err) {
     if (err instanceof Edge403Error && adjustClockSkewFromDateHeader(err.serverDate)) {
       return await runEdgeWs(text, voice, rate, timeoutMs, opts.signal);
+    }
+    // If a custom configured voice fails (e.g. unavailable on engine), fall back to engine default.
+    if (voice !== fallback && !opts.signal?.aborted) {
+      return await runEdgeWs(text, fallback, rate, timeoutMs, opts.signal);
     }
     throw err;
   }
