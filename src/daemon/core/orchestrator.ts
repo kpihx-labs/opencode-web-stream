@@ -604,9 +604,11 @@ export class Orchestrator {
 
   private async ensureAgentDescriptions(directory?: string) {
     if (this.agentsLoaded) return;
-    this.agentsLoaded = true;
     try {
       const agents = await this.client.listAgents(directory);
+      // A transient empty/v1 response must not permanently latch an empty catalog.
+      if (!agents.length) return;
+      this.agentsLoaded = true;
       this.agentCatalogCache = agents.map((a) => ({ id: a.id, name: a.name }));
       for (const a of agents) {
         if (a.description) {
