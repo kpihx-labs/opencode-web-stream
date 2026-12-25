@@ -555,3 +555,13 @@ A working voice turn logs `live on`, `streamer session created`, then
 | Words are transcribed but never acted on | The streamer answered off-format | `journalctl … \| jq 'select(.msg=="streamer decided")'` shows what it returned |
 | Everything works, then goes silent | Live was toggled off, or the session changed | `/api/status` lists the live sessions |
 | Delegates even though the answer is visible | Context-only mode is off, or the action is outside `[TURN ACTIONS]` | Check `delegation` in `[VOICE]` logs and `noDelegate` in `/api/status`; toggle the `no-delegate` chip |
+
+### 10.7 Mandatory post-edit closure (commit, push & deploy)
+
+Every change to `opencode-web-stream` is incomplete until all four steps below are executed and verified:
+
+1. **Typecheck, build & test locally**: `npm run typecheck && npm test` (and restart local `opencode-web-stream` + `opencode-web-lens` services).
+2. **Commit & push**: commit all changes and push to every configured remote (`gitlab` and `github`), then bump the parent submodule pointer if applicable.
+3. **Pull, build & restart on secondary/remote hosts** (e.g. `kpihx-pve-debian`): pull fast-forward, run `npm run build`, and restart `opencode-web-stream.service` + `opencode-web-lens.service`.
+4. **Verify live**: confirm both services are `active` and `/api/status` reflects the updated state.
+
